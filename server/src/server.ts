@@ -1,0 +1,1167 @@
+import * as fs from "fs/promises";
+import * as fsSync from "fs";
+import * as path from "path";
+import * as os from "os";
+import * as childProcess from "child_process";
+import fg from "fast-glob";
+import {
+  createConnection,
+  Definition,
+  DidChangeConfigurationNotification,
+  Diagnostic,
+  DiagnosticSeverity,
+  Hover,
+  InitializeParams,
+  InitializeResult,
+  Location,
+  Position,
+  ProposedFeatures,
+  Range,
+  CompletionItem,
+  CompletionItemKind,
+  CompletionParams,
+  SemanticTokens,
+  SemanticTokensBuilder,
+  SemanticTokensLegend,
+  SymbolInformation,
+  SymbolKind,
+  TextDocumentPositionParams,
+  TextDocumentSyncKind,
+  TextDocuments,
+  WorkspaceSymbolParams,
+} from "vscode-languageserver/node";
+import { TextDocument } from "vscode-languageserver-textdocument";
+import { URI } from "vscode-uri";
+
+type CslSymbol = {
+  name: string;
+  kind: SymbolKind;
+  location: Location;
+  detail?: string;
+};
+
+const connection = createConnection(ProposedFeatures.all);
+const documents = new TextDocuments(TextDocument);
+
+let workspaceFolders: string[] = [];
+
+//
+// Diagnostics (error squigglies)
+//
+
+type OpenDelim = {
+  ch: "{" | "(" | "[";
+  line: number;
+  col: number;
+};
+
+function openingForClosing(ch: string): "{" | "(" | "[" | null {
+  switch (ch) {
+    case "}":
+      return "{";
+    case ")":
+      return "(";
+    case "]":
+      return "[";
+    default:
+      return null;
+  }
+}
+
+function matchesPair(open: string, close: string): boolean {
+  return (
+    (open === "{" && close === "}") ||
+    (open === "(" && close === ")") ||
+    (open === "[" && close === "]")
+  );
+}
+
+function diagnosticAt(line: number, col: number, message: string): Diagnostic {
+  return {
+    severity: DiagnosticSeverity.Error,
+    range: Range.create(Position.create(line, col), Position.create(line, col + 1)),
+    message,
+    source: "csl",
+  };
+}
+
+function computeDiagnostics(text: string): Diagnostic[] {
+  const diags: Diagnostic[] = [];
+  const lines = text.split(/\r?\n/);
+  const stack: OpenDelim[] = [];
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex] ?? "";
+    let i = 0;
+
+    while (i < line.length) {
+      const ch = line[i] ?? "";
+
+      // Line comment
+      if (ch === "/" && line[i + 1] === "/") break;
+
+      // String literal (single-line). Supports escapes \" and \\.
+      if (ch === '"') {
+        const start = i;
+        i++;
+        let closed = false;
+        while (i < line.length) {
+          const c = line[i] ?? "";
+          if (c === "\\" && i + 1 < line.length) {
+            i += 2;
+            continue;
+          }
+          if (c === '"') {
+            i++;
+            closed = true;
+            break;
+          }
+          i++;
+        }
+        if (!closed) {
+          diags.push(diagnosticAt(lineIndex, start, 'Unterminated string literal (missing closing ")'));
+          // Stop scanning this line to avoid noisy follow-on errors.
+          break;
+        }
+        continue;
+      }
+
+      // Delimiters
+      if (ch === "{" || ch === "(" || ch === "[") {
+        stack.push({ ch: ch as OpenDelim["ch"], line: lineIndex, col: i });
+        i++;
+        continue;
+      }
+
+      if (ch === "}" || ch === ")" || ch === "]") {
+        const expectedOpen = openingForClosing(ch);
+        const top = stack[stack.length - 1];
+        if (!top || !expectedOpen) {
+          diags.push(diagnosticAt(lineIndex, i, `Unexpected '${ch}'`));
+          i++;
+          continue;
+        }
+
+        if (!matchesPair(top.ch, ch)) {
+          diags.push(
+            diagnosticAt(
+              lineIndex,
+              i,
+              `Mismatched closing '${ch}' (expected '${top.ch === "{" ? "}" : top.ch === "(" ? ")" : "]"}')`,
+            ),
+          );
+          // Recovery: pop one level to reduce cascading errors.
+          stack.pop();
+          i++;
+          continue;
+        }
+
+        stack.pop();
+        i++;
+        continue;
+      }
+
+      i++;
+    }
+  }
+
+  // Any remaining openings are unclosed.
+  for (const o of stack) {
+    diags.push(diagnosticAt(o.line, o.col, `Unclosed '${o.ch}'`));
+  }
+
+  return diags;
+}
+
+//
+// Real compiler integration for diagnostics
+//
+
+let cachedCompilerPath: string | null = null;
+let lastCompilerCheck = 0;
+const COMPILER_CHECK_INTERVAL_MS = 60_000; // Re-check every 60 seconds
+
+async function findNewestCompiler(): Promise<string | null> {
+  // On Windows: %APPDATA%/AllOut/*/AllOutClient.exe
+  // On other platforms this won't work, but CSL is Windows-focused for now.
+  const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
+  const allOutDir = path.join(appData, "AllOut");
+
+  try {
+    const entries = await fs.readdir(allOutDir, { withFileTypes: true });
+    const candidates: { exePath: string; mtime: number }[] = [];
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const exePath = path.join(allOutDir, entry.name, "AllOutClient.exe");
+      try {
+        const stat = await fs.stat(exePath);
+        if (stat.isFile()) {
+          candidates.push({ exePath, mtime: stat.mtimeMs });
+        }
+      } catch {
+        // exe doesn't exist in this folder, skip
+      }
+    }
+
+    if (candidates.length === 0) return null;
+
+    // Pick newest by mtime
+    candidates.sort((a, b) => b.mtime - a.mtime);
+    return candidates[0]!.exePath;
+  } catch (err) {
+    connection.console.log(`[server] findNewestCompiler error: ${String(err)}`);
+    return null;
+  }
+}
+
+async function getCompilerPath(): Promise<string | null> {
+  const now = Date.now();
+  if (cachedCompilerPath && now - lastCompilerCheck < COMPILER_CHECK_INTERVAL_MS) {
+    return cachedCompilerPath;
+  }
+
+  cachedCompilerPath = await findNewestCompiler();
+  lastCompilerCheck = now;
+
+  if (cachedCompilerPath) {
+    connection.console.log(`[server] using compiler: ${cachedCompilerPath}`);
+  } else {
+    connection.console.log("[server] no AllOutClient.exe found");
+  }
+
+  return cachedCompilerPath;
+}
+
+function parseCompilerOutput(output: string, targetFilePath: string): Diagnostic[] {
+  const diags: Diagnostic[] = [];
+  const lines = output.split(/\r?\n/);
+
+  // Format: "C:\path\to\file.csl(14,1): Error: Expected '(', got '}'."
+  // Also matches: "C:\path\to\file.csl(14,1): Warning: ..."
+  const errorRe = /^(.+?)\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
+
+  for (const line of lines) {
+    const m = line.match(errorRe);
+    if (!m) continue;
+
+    const filePath = m[1] ?? "";
+    const lineNum = parseInt(m[2] ?? "1", 10) - 1; // 1-based -> 0-based
+    const colNum = parseInt(m[3] ?? "1", 10) - 1;
+    const severityStr = (m[4] ?? "error").toLowerCase();
+    const message = m[5] ?? "";
+
+    // Only show diagnostics for the file we compiled (not imported files for now)
+    const normalizedTarget = path.normalize(targetFilePath).toLowerCase();
+    const normalizedFile = path.normalize(filePath).toLowerCase();
+    if (normalizedFile !== normalizedTarget) continue;
+
+    let severity: DiagnosticSeverity;
+    switch (severityStr) {
+      case "warning":
+        severity = DiagnosticSeverity.Warning;
+        break;
+      case "info":
+        severity = DiagnosticSeverity.Information;
+        break;
+      default:
+        severity = DiagnosticSeverity.Error;
+    }
+
+    diags.push({
+      severity,
+      range: Range.create(
+        Position.create(lineNum, colNum),
+        Position.create(lineNum, colNum + 1),
+      ),
+      message,
+      source: "csl-compiler",
+    });
+  }
+
+  return diags;
+}
+
+async function invokeCompiler(filePath: string): Promise<Diagnostic[]> {
+  const compilerPath = await getCompilerPath();
+  if (!compilerPath) {
+    // Fall back to text-based diagnostics if no compiler found
+    return [];
+  }
+
+  return new Promise((resolve) => {
+    const args = ["-csl", filePath];
+    const cwd = path.dirname(compilerPath);
+
+    const proc = childProcess.spawn(compilerPath, args, {
+      cwd,
+      windowsHide: true,
+      timeout: 30_000, // 30 second timeout
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+
+    proc.on("error", (err) => {
+      connection.console.log(`[server] compiler spawn error: ${String(err)}`);
+      resolve([]);
+    });
+
+    proc.on("close", (_code) => {
+      const allOutput = stdout + "\n" + stderr;
+      const diags = parseCompilerOutput(allOutput, filePath);
+      resolve(diags);
+    });
+  });
+}
+
+// Debounce validation to avoid hammering the compiler on every keystroke
+const pendingValidations = new Map<string, NodeJS.Timeout>();
+const DEBOUNCE_MS = 500;
+
+async function validateTextDocumentWithCompiler(doc: TextDocument) {
+  const uri = doc.uri;
+  const fsPath = URI.parse(uri).fsPath;
+
+  // Clear any pending validation for this document
+  const existing = pendingValidations.get(uri);
+  if (existing) clearTimeout(existing);
+
+  pendingValidations.set(
+    uri,
+    setTimeout(async () => {
+      pendingValidations.delete(uri);
+
+      // Try real compiler first
+      const compilerDiags = await invokeCompiler(fsPath);
+
+      if (compilerDiags.length > 0 || cachedCompilerPath) {
+        // Use compiler diagnostics (even if empty, compiler ran successfully)
+        connection.sendDiagnostics({ uri, diagnostics: compilerDiags });
+      } else {
+        // Fall back to text-based scanner
+        const textDiags = computeDiagnostics(doc.getText());
+        connection.sendDiagnostics({ uri, diagnostics: textDiags });
+      }
+    }, DEBOUNCE_MS),
+  );
+}
+
+function validateTextDocument(doc: TextDocument) {
+  // Kick off async validation (debounced)
+  validateTextDocumentWithCompiler(doc);
+}
+
+//
+// Semantic tokens (syntax highlighting via LSP)
+//
+
+const semanticTokenTypes = [
+  "comment",
+  "string",
+  "keyword",
+  "number",
+  "type",
+  "function",
+  "variable",
+  "property",
+] as const;
+
+type SemanticTokenType = (typeof semanticTokenTypes)[number];
+
+const semanticLegend: SemanticTokensLegend = {
+  tokenTypes: [...semanticTokenTypes],
+  tokenModifiers: [],
+};
+
+type RawToken = {
+  line: number;
+  start: number;
+  length: number;
+  type: SemanticTokenType;
+};
+
+function isIdentStart(ch: string): boolean {
+  return /[A-Za-z_]/.test(ch);
+}
+
+function isIdentChar(ch: string): boolean {
+  return /[A-Za-z0-9_]/.test(ch);
+}
+
+function isDigit(ch: string): boolean {
+  return /[0-9]/.test(ch);
+}
+
+const keywordSet = new Set([
+  "if",
+  "else",
+  "for",
+  "while",
+  "return",
+  "defer",
+  "break",
+  "continue",
+  "switch",
+  "case",
+  "default",
+  "foreach",
+  "in",
+  "using",
+  "ref",
+  "true",
+  "false",
+  "null",
+]);
+
+const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc"]);
+
+const builtinTypeSet = new Set([
+  "int",
+  "uint",
+  "bool",
+  "float",
+  "string",
+  "typeid",
+  "any",
+  "v2",
+  "v3",
+  "v4",
+  "s8",
+  "s16",
+  "s32",
+  "s64",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "b8",
+  "b16",
+  "b32",
+  "b64",
+  "f32",
+  "f64",
+]);
+
+function addToken(
+  byKey: Map<string, RawToken>,
+  line: number,
+  start: number,
+  length: number,
+  type: SemanticTokenType,
+) {
+  if (length <= 0) return;
+  const key = `${line}:${start}:${length}`;
+  byKey.set(key, { line, start, length, type });
+}
+
+function tokenizeCsl(text: string): RawToken[] {
+  const tokenByKey = new Map<string, RawToken>();
+  const lines = text.split(/\r?\n/);
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex] ?? "";
+    let i = 0;
+
+    while (i < line.length) {
+      const ch = line[i] ?? "";
+
+      // Line comment (//...) if not inside string (we're not tracking multi-line strings)
+      if (ch === "/" && line[i + 1] === "/") {
+        addToken(tokenByKey, lineIndex, i, line.length - i, "comment");
+        break;
+      }
+
+      // String literal ("..."), supports escapes \" and \\
+      if (ch === '"') {
+        const start = i;
+        i++; // skip opening quote
+        while (i < line.length) {
+          const c = line[i] ?? "";
+          if (c === "\\" && i + 1 < line.length) {
+            i += 2;
+            continue;
+          }
+          if (c === '"') {
+            i++;
+            break;
+          }
+          i++;
+        }
+        addToken(tokenByKey, lineIndex, start, i - start, "string");
+        continue;
+      }
+
+      // Preprocessor-like directives (#foo)
+      if (ch === "#") {
+        const start = i;
+        i++;
+        while (i < line.length && isIdentChar(line[i] ?? "")) i++;
+        addToken(tokenByKey, lineIndex, start, i - start, "keyword");
+        continue;
+      }
+
+      // Number literal
+      if (isDigit(ch)) {
+        const start = i;
+        i++;
+        while (i < line.length && isDigit(line[i] ?? "")) i++;
+        if (line[i] === "." && isDigit(line[i + 1] ?? "")) {
+          i++; // dot
+          while (i < line.length && isDigit(line[i] ?? "")) i++;
+        }
+        addToken(tokenByKey, lineIndex, start, i - start, "number");
+        continue;
+      }
+
+      // Identifier / keyword
+      if (isIdentStart(ch)) {
+        const start = i;
+        i++;
+        while (i < line.length && isIdentChar(line[i] ?? "")) i++;
+        const word = line.slice(start, i);
+
+        // Determine context for property/method-ish tokens.
+        const prevChar = start > 0 ? (line[start - 1] ?? "") : "";
+        const prevPrevChar = start > 1 ? (line[start - 2] ?? "") : "";
+        const isProperty = prevChar === ".";
+        const isMethod = prevChar === ">" && prevPrevChar === "-"; // '->foo'
+
+        if (typeKeywordSet.has(word) || builtinTypeSet.has(word)) {
+          addToken(tokenByKey, lineIndex, start, i - start, "type");
+        } else if (keywordSet.has(word)) {
+          addToken(tokenByKey, lineIndex, start, i - start, "keyword");
+        } else if (isProperty) {
+          addToken(tokenByKey, lineIndex, start, i - start, "property");
+        } else if (isMethod) {
+          addToken(tokenByKey, lineIndex, start, i - start, "function");
+        } else {
+          addToken(tokenByKey, lineIndex, start, i - start, "variable");
+        }
+        continue;
+      }
+
+      i++;
+    }
+  }
+
+  // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|struct|class|...')
+  const decls = parseSymbolsFromText("file://semantic-tokens", text);
+  for (const d of decls) {
+    const r = d.location.range;
+    const line = r.start.line;
+    const start = r.start.character;
+    const length = Math.max(0, r.end.character - r.start.character);
+    if (length <= 0) continue;
+    const declType: SemanticTokenType =
+      d.kind === SymbolKind.Function ? "function" : "type";
+    addToken(tokenByKey, line, start, length, declType);
+  }
+
+  const tokens = [...tokenByKey.values()];
+  tokens.sort((a, b) => (a.line - b.line) || (a.start - b.start) || (a.length - b.length));
+  return tokens;
+}
+
+function buildSemanticTokens(text: string): SemanticTokens {
+  const builder = new SemanticTokensBuilder();
+  const tokens = tokenizeCsl(text);
+  const typeIndex = new Map<string, number>(
+    semanticLegend.tokenTypes.map((t, idx) => [t, idx]),
+  );
+
+  for (const t of tokens) {
+    const idx = typeIndex.get(t.type);
+    if (idx === undefined) continue;
+    builder.push(t.line, t.start, t.length, idx, 0);
+  }
+
+  return builder.build();
+}
+
+// Per-document symbol cache.
+const symbolsByUri = new Map<string, CslSymbol[]>();
+
+// Global name -> symbol(s) index (rebuilt whenever symbolsByUri changes).
+let symbolsByName = new Map<string, CslSymbol[]>();
+
+function rebuildNameIndex() {
+  const next = new Map<string, CslSymbol[]>();
+  for (const syms of symbolsByUri.values()) {
+    for (const s of syms) {
+      const arr = next.get(s.name) ?? [];
+      arr.push(s);
+      next.set(s.name, arr);
+    }
+  }
+  symbolsByName = next;
+}
+
+connection.console.log("[server] starting CSL language server…");
+
+function positionInRange(pos: Position, range: Range): boolean {
+  const afterStart =
+    pos.line > range.start.line ||
+    (pos.line === range.start.line && pos.character >= range.start.character);
+  const beforeEnd =
+    pos.line < range.end.line ||
+    (pos.line === range.end.line && pos.character <= range.end.character);
+  return afterStart && beforeEnd;
+}
+
+function wordAt(text: string, position: Position): { word: string; range: Range } | null {
+  const lines = text.split(/\r?\n/);
+  const line = lines[position.line];
+  if (line === undefined) return null;
+
+  const isWord = (ch: string) => /[A-Za-z0-9_]/.test(ch);
+  let start = position.character;
+  let end = position.character;
+
+  if (start > 0 && !isWord(line[start]) && isWord(line[start - 1])) {
+    start -= 1;
+    end -= 1;
+  }
+
+  while (start > 0 && isWord(line[start - 1])) start--;
+  while (end < line.length && isWord(line[end])) end++;
+
+  if (start === end) return null;
+  const word = line.slice(start, end);
+  return {
+    word,
+    range: Range.create(
+      Position.create(position.line, start),
+      Position.create(position.line, end),
+    ),
+  };
+}
+
+function importPathAt(text: string, position: Position): { raw: string; range: Range } | null {
+  const lines = text.split(/\r?\n/);
+  const line = lines[position.line];
+  if (line === undefined) return null;
+  const importMatch = line.match(/^\s*import\s+"([^"]*)"/);
+  if (!importMatch) return null;
+
+  const raw = importMatch[1] ?? "";
+  const firstQuote = line.indexOf('"');
+  const secondQuote = line.indexOf('"', firstQuote + 1);
+  if (firstQuote < 0 || secondQuote < 0) return null;
+
+  const range = Range.create(
+    Position.create(position.line, firstQuote + 1),
+    Position.create(position.line, secondQuote),
+  );
+  if (!positionInRange(position, range)) return null;
+  return { raw, range };
+}
+
+function completionPrefixAt(text: string, position: Position): { prefix: string; replaceRange: Range } {
+  const lines = text.split(/\r?\n/);
+  const line = lines[position.line] ?? "";
+  const isWord = (ch: string) => /[A-Za-z0-9_]/.test(ch);
+
+  let start = Math.min(position.character, line.length);
+  while (start > 0 && isWord(line[start - 1] ?? "")) start--;
+  const end = Math.min(position.character, line.length);
+  const prefix = line.slice(start, end);
+
+  return {
+    prefix,
+    replaceRange: Range.create(
+      Position.create(position.line, start),
+      Position.create(position.line, end),
+    ),
+  };
+}
+
+function completionMemberAccessAt(text: string, position: Position): { receiverName: string; operator: "->" | "." } | null {
+  const lines = text.split(/\r?\n/);
+  const line = lines[position.line] ?? "";
+  const before = line.slice(0, Math.min(position.character, line.length));
+
+  // Match "... ident   ->   <cursor>" (allow whitespace between).
+  const arrowMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*->\s*$/);
+  if (arrowMatch) return { receiverName: arrowMatch[1]!, operator: "->" };
+
+  // Match "... ident   .   <cursor>"
+  const dotMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/);
+  if (dotMatch) return { receiverName: dotMatch[1]!, operator: "." };
+
+  return null;
+}
+
+function normalizeTypeName(raw: string): string {
+  let s = raw.trim();
+  // Drop common modifiers/attributes.
+  s = s.replace(/^using\s+/, "");
+  s = s.replace(/^ref\s+/, "");
+  s = s.replace(/^\^+/, "");
+  s = s.replace(/\s+#\w+.*$/, ""); // "#resolve", "#gc_root", etc.
+  s = s.replace(/\s+ref\b/g, "");
+  s = s.trim();
+  return s;
+}
+
+function splitParamsTopLevel(params: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+
+  for (let i = 0; i < params.length; i++) {
+    const ch = params[i] ?? "";
+    if (ch === "(") depthParen++;
+    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
+    else if (ch === "[") depthBracket++;
+    else if (ch === "]") depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === "{") depthBrace++;
+    else if (ch === "}") depthBrace = Math.max(0, depthBrace - 1);
+
+    if (ch === "," && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function tryParseProcInfoFromDetail(detail: string): { receiverType?: string; returnType?: string } | null {
+  // detail is built from the full decl line (after name/kind) so it typically includes:
+  // "Foo :: proc(a: T, ...) -> R ..." or "Foo :: proc(using self: ref Rect) -> float { ... }"
+  const m = detail.match(/::\s*proc\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
+  if (!m) return null;
+  const rawParams = (m[1] ?? "").trim();
+  const rawReturn = (m[2] ?? "").trim();
+
+  let receiverType: string | undefined;
+  const parts = splitParamsTopLevel(rawParams);
+
+  // Pick the first non-generic parameter ($T...) as receiver candidate.
+  for (const p of parts) {
+    const pTrim = p.trim();
+    if (!pTrim) continue;
+    if (pTrim.startsWith("$")) continue;
+
+    // Examples:
+    // - "entity: Entity #resolve"
+    // - "using self: ref Rect"
+    // - "using it: ref Entity_Iterator"
+    const typeMatch = pTrim.match(/:\s*([^=]+?)(?:\s*=|$)/);
+    if (!typeMatch) continue;
+    receiverType = normalizeTypeName(typeMatch[1] ?? "");
+    if (receiverType) break;
+  }
+
+  const returnType = rawReturn ? normalizeTypeName(rawReturn) : undefined;
+  return { receiverType, returnType };
+}
+
+function getReturnTypeForProcName(name: string): string | null {
+  const matches = symbolsByName.get(name) ?? [];
+  for (const s of matches) {
+    if (!s.detail) continue;
+    const info = tryParseProcInfoFromDetail(s.detail);
+    if (info?.returnType) return info.returnType;
+  }
+  return null;
+}
+
+function inferTypeOfIdentifierNearPosition(docText: string, position: Position, ident: string): string | null {
+  const lines = docText.split(/\r?\n/);
+  const uptoLine = Math.min(position.line, lines.length - 1);
+
+  for (let i = uptoLine; i >= 0; i--) {
+    const line = lines[i] ?? "";
+    const slice = (i === position.line) ? line.slice(0, Math.min(position.character, line.length)) : line;
+
+    // Explicit typed decl: "x: Type"
+    const typed = slice.match(new RegExp(`\\b${ident}\\s*:\\s*([^\\s=;]+)`));
+    if (typed) return normalizeTypeName(typed[1] ?? "");
+
+    // Inferred from call: "x := foo(...)" and foo has a known return type.
+    const call = slice.match(new RegExp(`\\b${ident}\\s*:=\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(`));
+    if (call) {
+      const callee = call[1] ?? "";
+      const ret = getReturnTypeForProcName(callee);
+      if (ret) return ret;
+    }
+
+    // new(Type)
+    const nw = slice.match(new RegExp(`\\b${ident}\\s*:=\\s*new\\(\\s*([A-Za-z_][A-Za-z0-9_]*)`));
+    if (nw) return normalizeTypeName(nw[1] ?? "");
+  }
+
+  return null;
+}
+
+function completionItemKindFromSymbolKind(kind: SymbolKind): CompletionItemKind {
+  switch (kind) {
+    case SymbolKind.Function:
+    case SymbolKind.Method:
+      return CompletionItemKind.Function;
+    case SymbolKind.Class:
+      return CompletionItemKind.Class;
+    case SymbolKind.Struct:
+      return CompletionItemKind.Struct;
+    case SymbolKind.Enum:
+      return CompletionItemKind.Enum;
+    case SymbolKind.Interface:
+      return CompletionItemKind.Interface;
+    case SymbolKind.Variable:
+    case SymbolKind.Field:
+      return CompletionItemKind.Variable;
+    default:
+      return CompletionItemKind.Text;
+  }
+}
+
+function classifyKind(kindToken: string): SymbolKind {
+  switch (kindToken) {
+    case "proc":
+      return SymbolKind.Function;
+    case "struct":
+      return SymbolKind.Struct;
+    case "class":
+      return SymbolKind.Class;
+    case "enum":
+      return SymbolKind.Enum;
+    case "union":
+      return SymbolKind.Struct;
+    default:
+      return SymbolKind.Variable;
+  }
+}
+
+function parseSymbolsFromText(uri: string, text: string): CslSymbol[] {
+  const out: CslSymbol[] = [];
+  const lines = text.split(/\r?\n/);
+
+  // Matches: Foo :: proc ... / Foo :: struct ... / Foo :: class ...
+  const declRe =
+    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|struct|class|enum|union)\b(.*)$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const m = line.match(declRe);
+    if (!m) continue;
+    const name = m[1]!;
+    const kindToken = m[2]!;
+
+    const nameStartChar = line.indexOf(name);
+    const nameEndChar = nameStartChar + name.length;
+    const range = Range.create(
+      Position.create(i, Math.max(0, nameStartChar)),
+      Position.create(i, Math.max(0, nameEndChar)),
+    );
+
+    const kind = classifyKind(kindToken);
+    const detail = `${name} :: ${kindToken}${(m[3] ?? "").trim() ? " " + (m[3] ?? "").trim() : ""}`;
+    out.push({
+      name,
+      kind,
+      location: Location.create(uri, range),
+      detail,
+    });
+  }
+
+  return out;
+}
+
+async function indexWorkspaceOnce() {
+  if (workspaceFolders.length === 0) return;
+
+  const patterns = workspaceFolders.map((wf) => path.join(wf, "**/*.csl").replaceAll("\\", "/"));
+  const files = await fg(patterns, { dot: false, onlyFiles: true, unique: true });
+
+  connection.console.log(`[server] indexing workspace: ${workspaceFolders.join(", ")}`);
+  connection.console.log(`[server] found ${files.length} *.csl files`);
+
+  for (const filePath of files) {
+    const uri = URI.file(filePath).toString();
+    // If already tracked (e.g. open document), skip disk read.
+    if (documents.get(uri)) continue;
+    const text = await fs.readFile(filePath, "utf8");
+    symbolsByUri.set(uri, parseSymbolsFromText(uri, text));
+  }
+
+  rebuildNameIndex();
+  connection.console.log(`[server] index ready: ${symbolsByName.size} unique symbol names`);
+}
+
+async function indexCoreLibrariesFromCompiler() {
+  // Find the compiler first (this also caches it)
+  const compilerPath = await getCompilerPath();
+  if (!compilerPath) {
+    connection.console.log("[server] core library: no compiler found, skipping core library indexing");
+    return;
+  }
+
+  // Derive the res/csl folder from the compiler path
+  // Compiler is at: C:\...\AllOut\<hash>-editor\AllOutClient.exe
+  // Core libs are at: C:\...\AllOut\<hash>-editor\res\csl\*.csl
+  const compilerDir = path.dirname(compilerPath);
+  const cslDir = path.join(compilerDir, "res", "csl");
+
+  try {
+    const stat = await fs.stat(cslDir);
+    if (!stat.isDirectory()) {
+      connection.console.log(`[server] core library: ${cslDir} is not a directory`);
+      return;
+    }
+  } catch {
+    connection.console.log(`[server] core library: ${cslDir} does not exist`);
+    return;
+  }
+
+  // Find all .csl files in the res/csl folder
+  const pattern = path.join(cslDir, "**/*.csl").replaceAll("\\", "/");
+  const files = await fg([pattern], { dot: false, onlyFiles: true, unique: true });
+
+  connection.console.log(`[server] core library: found ${files.length} file(s) in ${cslDir}`);
+
+  for (const filePath of files) {
+    try {
+      const absPath = path.resolve(filePath);
+      const uri = URI.file(absPath).toString();
+      // Skip if already tracked (e.g., user has it open)
+      if (documents.get(uri)) continue;
+      const text = await fs.readFile(absPath, "utf8");
+      symbolsByUri.set(uri, parseSymbolsFromText(uri, text));
+      connection.console.log(`[server] core library: indexed ${path.basename(absPath)}`);
+    } catch (err: unknown) {
+      connection.console.error(
+        `[server] core library: failed to index ${String(filePath)}: ${String(err)}`,
+      );
+    }
+  }
+
+  rebuildNameIndex();
+  connection.console.log(`[server] core library ready: ${symbolsByName.size} unique symbol names`);
+}
+
+function upsertSymbolsForDocument(doc: TextDocument) {
+  const uri = doc.uri;
+  symbolsByUri.set(uri, parseSymbolsFromText(uri, doc.getText()));
+  rebuildNameIndex();
+  connection.console.log(`[server] updated symbols for open doc: ${uri} (unique names: ${symbolsByName.size})`);
+}
+
+documents.onDidOpen((e) => {
+  upsertSymbolsForDocument(e.document);
+  validateTextDocument(e.document);
+});
+documents.onDidChangeContent((e) => {
+  upsertSymbolsForDocument(e.document);
+  validateTextDocument(e.document);
+});
+documents.onDidClose((e) => {
+  // Keep symbols from disk version if file exists; for MVP just delete.
+  symbolsByUri.delete(e.document.uri);
+  rebuildNameIndex();
+  connection.sendDiagnostics({ uri: e.document.uri, diagnostics: [] });
+});
+
+connection.onInitialize(async (params: InitializeParams): Promise<InitializeResult> => {
+  workspaceFolders =
+    (params.workspaceFolders ?? [])
+      .map((wf) => URI.parse(wf.uri).fsPath)
+      .filter(Boolean) ?? [];
+
+  connection.console.log(`[server] initialize: workspaceFolders=${workspaceFolders.length}`);
+  await indexWorkspaceOnce();
+  await indexCoreLibrariesFromCompiler();
+
+  const result: InitializeResult = {
+    capabilities: {
+      textDocumentSync: TextDocumentSyncKind.Incremental,
+      definitionProvider: true,
+      hoverProvider: true,
+      workspaceSymbolProvider: true,
+      completionProvider: {
+        triggerCharacters: [".", ":", '"'],
+      },
+      semanticTokensProvider: {
+        legend: semanticLegend,
+        full: true,
+        range: false,
+      },
+    },
+  };
+  return result;
+});
+
+connection.onInitialized(() => {
+  connection.client.register(DidChangeConfigurationNotification.type, undefined);
+  connection.console.log("[server] initialized");
+});
+
+connection.languages.semanticTokens.on((params): SemanticTokens => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return { data: [] };
+  return buildSemanticTokens(doc.getText());
+});
+
+connection.onCompletion((params: CompletionParams): CompletionItem[] => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return [];
+
+  const text = doc.getText();
+  const { prefix, replaceRange } = completionPrefixAt(text, params.position);
+  const prefixLower = prefix.toLowerCase();
+  const memberAccess = completionMemberAccessAt(text, params.position);
+
+  const items: CompletionItem[] = [];
+  const pushIfMatches = (
+    label: string,
+    kind: CompletionItemKind,
+    detail?: string,
+    sortGroup?: string,
+  ) => {
+    if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) return;
+    items.push({
+      label,
+      kind,
+      detail,
+      textEdit: {
+        range: replaceRange,
+        newText: label,
+      },
+      sortText: `${sortGroup ?? "z"}_${label.toLowerCase()}`,
+    });
+  };
+
+  // Keywords + builtins.
+  for (const kw of keywordSet) pushIfMatches(kw, CompletionItemKind.Keyword, "keyword", "a");
+  for (const kw of typeKeywordSet) pushIfMatches(kw, CompletionItemKind.Keyword, "type keyword", "a");
+  for (const t of builtinTypeSet) pushIfMatches(t, CompletionItemKind.TypeParameter, "builtin type", "a");
+
+  // If we're completing after member access, try to be type-aware:
+  // For "x->", suggest only procs whose first non-generic parameter type matches x's inferred type.
+  if (memberAccess?.operator === "->") {
+    const receiverType = inferTypeOfIdentifierNearPosition(text, params.position, memberAccess.receiverName);
+    if (receiverType) {
+      for (const [name, matches] of symbolsByName.entries()) {
+        const best = matches[0];
+        if (!best?.detail) continue;
+        if (best.kind !== SymbolKind.Function) continue;
+        const info = tryParseProcInfoFromDetail(best.detail);
+        if (!info?.receiverType) continue;
+        if (info.receiverType !== receiverType) continue;
+        pushIfMatches(name, CompletionItemKind.Method, best.detail, "b");
+      }
+    }
+  } else {
+    // Workspace symbols (top-level decls from our index).
+    for (const [name, matches] of symbolsByName.entries()) {
+      const best = matches[0];
+      if (!best) continue;
+      pushIfMatches(name, completionItemKindFromSymbolKind(best.kind), best.detail, "b");
+    }
+  }
+
+  items.sort((a, b) => (a.sortText ?? "").localeCompare(b.sortText ?? ""));
+  return items.slice(0, 200);
+});
+
+connection.onDefinition((params: TextDocumentPositionParams): Definition => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) {
+    connection.console.log(`[server] definition: no open doc for uri=${params.textDocument.uri}`);
+    return [];
+  }
+
+  const text = doc.getText();
+  const importHit = importPathAt(text, params.position);
+  if (importHit) {
+    const docPath = URI.parse(doc.uri).fsPath;
+    const baseDir = path.dirname(docPath);
+
+    // Resolve relative imports. If no extension, try ".csl".
+    const raw = importHit.raw;
+    const candidate =
+      path.extname(raw).length === 0 ? `${raw}.csl` : raw;
+    const resolved = path.resolve(baseDir, candidate);
+    const targetUri = URI.file(resolved).toString();
+
+    // Go to start of file.
+    connection.console.log(`[server] definition(import): ${importHit.raw} -> ${targetUri}`);
+    return Location.create(targetUri, Range.create(Position.create(0, 0), Position.create(0, 0)));
+  }
+
+  const hit = wordAt(text, params.position);
+  if (!hit) {
+    connection.console.log("[server] definition: no word at position");
+    return [];
+  }
+
+  const matches = symbolsByName.get(hit.word) ?? [];
+  connection.console.log(`[server] definition(symbol): ${hit.word} -> ${matches.length} match(es)`);
+  return matches.map((m) => m.location);
+});
+
+connection.onHover((params: TextDocumentPositionParams): Hover | null => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return null;
+  const text = doc.getText();
+
+  const importHit = importPathAt(text, params.position);
+  if (importHit) {
+    return {
+      range: importHit.range,
+      contents: {
+        kind: "markdown",
+        value: `**import** \`${importHit.raw}\``,
+      },
+    };
+  }
+
+  const hit = wordAt(text, params.position);
+  if (!hit) return null;
+  const matches = symbolsByName.get(hit.word) ?? [];
+  const best = matches[0];
+  if (!best) return null;
+
+  return {
+    range: hit.range,
+    contents: {
+      kind: "markdown",
+      value: best.detail ? `\`${best.detail}\`` : `\`${best.name}\``,
+    },
+  };
+});
+
+connection.onWorkspaceSymbol((params: WorkspaceSymbolParams): SymbolInformation[] => {
+  const query = (params.query ?? "").toLowerCase();
+  const out: SymbolInformation[] = [];
+
+  for (const syms of symbolsByUri.values()) {
+    for (const s of syms) {
+      if (query && !s.name.toLowerCase().includes(query)) continue;
+      out.push({
+        name: s.name,
+        kind: s.kind,
+        location: s.location,
+      });
+    }
+  }
+
+  return out;
+});
+
+documents.listen(connection);
+connection.listen();

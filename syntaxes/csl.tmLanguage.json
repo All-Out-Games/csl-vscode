@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "CSL",
+  "scopeName": "source.csl",
+  "patterns": [
+    {
+      "name": "comment.line.double-slash.csl",
+      "match": "//.*$"
+    },
+    {
+      "name": "string.quoted.double.csl",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.csl",
+          "match": "\\\\."
+        }
+      ]
+    },
+    {
+      "name": "keyword.control.csl",
+      "match": "\\b(if|else|for|while|return|defer|break|continue)\\b"
+    },
+    {
+      "name": "storage.type.csl",
+      "match": "\\b(struct|class|enum|union|proc)\\b"
+    },
+    {
+      "name": "keyword.other.directive.csl",
+      "match": "#\\w+"
+    },
+    {
+      "name": "constant.numeric.csl",
+      "match": "\\b\\d+(\\.\\d+)?\\b"
+    }
+  ]
+}
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,12 @@
+// Minimal file to verify the extension activates + LSP features work.
+
+Foo :: proc() {
+    // Put cursor on Foo below and press F12.
+    Foo()
+}
+
+Bar :: struct {
+    x: int
+}
+
+

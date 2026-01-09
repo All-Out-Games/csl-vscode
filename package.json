@@ -2,7 +2,7 @@
   "name": "csl-language-tools",
   "displayName": "CSL Language Tools",
   "description": "Basic language support for CSL (.csl): Go to Definition, Hover, Workspace Symbols.",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "publisher": "local",
   "private": false,
   "license": "UNLICENSED",
@@ -59,14 +59,3 @@
     "vscode": "^1.1.37"
   }
 }
-
-
-
-
-
-
-
-
-
-
-

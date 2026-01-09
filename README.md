@@ -20,7 +20,7 @@ npm run compile
 
 3. Press **F5** (or Run → Start Debugging). This launches an “Extension Development Host”.
 4. In the dev host window, open your game folder (the repo root), then open a `*.csl` file.
-5. Try **F12** / “Go to Definition” on a symbol like `Foo` in `Foo :: proc(...) { ... }`.
+5. Try **F12** / “Go to Definition” on a symbol like `Foo` in `Foo :: proc/method(...) { ... }`.
 
 ### Notes / limitations (MVP)
 

@@ -422,7 +422,7 @@ const keywordSet = new Set([
   "null",
 ]);
 
-const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc"]);
+const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc", "method"]);
 
 const builtinTypeSet = new Set([
   "int",
@@ -553,7 +553,7 @@ function tokenizeCsl(text: string): RawToken[] {
     }
   }
 
-  // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|struct|class|...')
+  // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|method|struct|class|...')
   const decls = parseSymbolsFromText("file://semantic-tokens", text);
   for (const d of decls) {
     const r = d.location.range;
@@ -743,7 +743,7 @@ function splitParamsTopLevel(params: string): string[] {
 function tryParseProcInfoFromDetail(detail: string): { receiverType?: string; returnType?: string } | null {
   // detail is built from the full decl line (after name/kind) so it typically includes:
   // "Foo :: proc(a: T, ...) -> R ..." or "Foo :: proc(using self: ref Rect) -> float { ... }"
-  const m = detail.match(/::\s*proc\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
+  const m = detail.match(/::\s*(proc|method)\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
   if (!m) return null;
   const rawParams = (m[1] ?? "").trim();
   const rawReturn = (m[2] ?? "").trim();
@@ -834,6 +834,8 @@ function classifyKind(kindToken: string): SymbolKind {
   switch (kindToken) {
     case "proc":
       return SymbolKind.Function;
+    case "method":
+      return SymbolKind.Function;
     case "struct":
       return SymbolKind.Struct;
     case "class":
@@ -853,7 +855,7 @@ function parseSymbolsFromText(uri: string, text: string): CslSymbol[] {
 
   // Matches: Foo :: proc ... / Foo :: struct ... / Foo :: class ...
   const declRe =
-    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|struct|class|enum|union)\b(.*)$/;
+    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|method|struct|class|enum|union)\b(.*)$/;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";

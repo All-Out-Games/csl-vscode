@@ -345,7 +345,7 @@ const keywordSet = new Set([
     "false",
     "null",
 ]);
-const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc"]);
+const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc", "method"]);
 const builtinTypeSet = new Set([
     "int",
     "uint",
@@ -465,7 +465,7 @@ function tokenizeCsl(text) {
             i++;
         }
     }
-    // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|struct|class|...')
+    // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|method|struct|class|...')
     const decls = parseSymbolsFromText("file://semantic-tokens", text);
     for (const d of decls) {
         const r = d.location.range;
@@ -631,7 +631,7 @@ function splitParamsTopLevel(params) {
 function tryParseProcInfoFromDetail(detail) {
     // detail is built from the full decl line (after name/kind) so it typically includes:
     // "Foo :: proc(a: T, ...) -> R ..." or "Foo :: proc(using self: ref Rect) -> float { ... }"
-    const m = detail.match(/::\s*proc\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
+    const m = detail.match(/::\s*(proc|method)\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
     if (!m)
         return null;
     const rawParams = (m[1] ?? "").trim();
@@ -719,6 +719,8 @@ function classifyKind(kindToken) {
     switch (kindToken) {
         case "proc":
             return node_1.SymbolKind.Function;
+        case "method":
+            return node_1.SymbolKind.Function;
         case "struct":
             return node_1.SymbolKind.Struct;
         case "class":
@@ -735,7 +737,7 @@ function parseSymbolsFromText(uri, text) {
     const out = [];
     const lines = text.split(/\r?\n/);
     // Matches: Foo :: proc ... / Foo :: struct ... / Foo :: class ...
-    const declRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|struct|class|enum|union)\b(.*)$/;
+    const declRe = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|method|struct|class|enum|union)\b(.*)$/;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i] ?? "";
         const m = line.match(declRe);

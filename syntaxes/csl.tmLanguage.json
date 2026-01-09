@@ -24,7 +24,7 @@
     },
     {
       "name": "storage.type.csl",
-      "match": "\\b(struct|class|enum|union|proc)\\b"
+      "match": "\\b(struct|class|enum|union|proc|method)\\b"
     },
     {
       "name": "keyword.other.directive.csl",

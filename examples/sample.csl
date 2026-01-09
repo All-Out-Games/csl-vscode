@@ -9,4 +9,8 @@ Bar :: struct {
     x: int
 }
 
+Foo :: method() {
+    this.x = 10;
+}
+
 

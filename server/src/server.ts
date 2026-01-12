@@ -237,24 +237,60 @@ function parseCompilerOutput(output: string, targetFilePath: string): Diagnostic
   const diags: Diagnostic[] = [];
   const lines = output.split(/\r?\n/);
 
-  // Format: "C:\path\to\file.csl(14,1): Error: Expected '(', got '}'."
-  // Also matches: "C:\path\to\file.csl(14,1): Warning: ..."
-  const errorRe = /^(.+?)\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
+  // Format 1: "C:\path\to\file.csl(14,1): Error: Expected '(', got '}'."
+  // Format 2: "(14,1): Error: message" (no file path prefix - assume target file)
+  const errorWithPathRe = /^(.+?)\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
+  const errorNoPathRe = /^\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
+
+  connection.console.log(`[server] parseCompilerOutput: target=${targetFilePath}, lines=${lines.length}`);
 
   for (const line of lines) {
-    const m = line.match(errorRe);
-    if (!m) continue;
+    let filePath: string;
+    let lineNum: number;
+    let colNum: number;
+    let severityStr: string;
+    let message: string;
 
-    const filePath = m[1] ?? "";
-    const lineNum = parseInt(m[2] ?? "1", 10) - 1; // 1-based -> 0-based
-    const colNum = parseInt(m[3] ?? "1", 10) - 1;
-    const severityStr = (m[4] ?? "error").toLowerCase();
-    const message = m[5] ?? "";
+    // Try format with file path first
+    const mWithPath = line.match(errorWithPathRe);
+    if (mWithPath) {
+      filePath = mWithPath[1] ?? "";
+      lineNum = parseInt(mWithPath[2] ?? "1", 10) - 1;
+      colNum = parseInt(mWithPath[3] ?? "1", 10) - 1;
+      severityStr = (mWithPath[4] ?? "error").toLowerCase();
+      message = mWithPath[5] ?? "";
+    } else {
+      // Try format without file path
+      const mNoPath = line.match(errorNoPathRe);
+      if (mNoPath) {
+        filePath = targetFilePath; // Assume it's for the target file
+        lineNum = parseInt(mNoPath[1] ?? "1", 10) - 1;
+        colNum = parseInt(mNoPath[2] ?? "1", 10) - 1;
+        severityStr = (mNoPath[3] ?? "error").toLowerCase();
+        message = mNoPath[4] ?? "";
+      } else {
+        // Log non-empty lines that didn't match - helps identify format differences
+        if (line.trim().length > 0) {
+          connection.console.log(`[server] parseCompilerOutput: no match for line: ${line.slice(0, 200)}`);
+        }
+        continue;
+      }
+    }
+
+    // Handle (0,0) as line 0 col 0 (beginning of file)
+    if (lineNum < 0) lineNum = 0;
+    if (colNum < 0) colNum = 0;
 
     // Only show diagnostics for the file we compiled (not imported files for now)
     const normalizedTarget = path.normalize(targetFilePath).toLowerCase();
     const normalizedFile = path.normalize(filePath).toLowerCase();
-    if (normalizedFile !== normalizedTarget) continue;
+    connection.console.log(`[server] parseCompilerOutput: matched error in file=${normalizedFile}`);
+    connection.console.log(`[server] parseCompilerOutput: target file=${normalizedTarget}`);
+    if (normalizedFile !== normalizedTarget) {
+      connection.console.log(`[server] parseCompilerOutput: SKIPPED - path mismatch`);
+      continue;
+    }
+    connection.console.log(`[server] parseCompilerOutput: ADDED diagnostic: ${message}`);
 
     let severity: DiagnosticSeverity;
     switch (severityStr) {
@@ -282,6 +318,24 @@ function parseCompilerOutput(output: string, targetFilePath: string): Diagnostic
   return diags;
 }
 
+function findScriptsFolder(filePath: string): string | null {
+  // Walk up the directory tree to find a folder named "scripts"
+  let current = path.dirname(filePath);
+  const root = path.parse(current).root;
+
+  while (current !== root) {
+    const folderName = path.basename(current);
+    if (folderName.toLowerCase() === "scripts") {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  return null;
+}
+
 async function invokeCompiler(filePath: string): Promise<Diagnostic[]> {
   const compilerPath = await getCompilerPath();
   if (!compilerPath) {
@@ -289,8 +343,17 @@ async function invokeCompiler(filePath: string): Promise<Diagnostic[]> {
     return [];
   }
 
+  // Compiler expects the "scripts" folder, not the individual file
+  const scriptsFolder = findScriptsFolder(filePath);
+  if (!scriptsFolder) {
+    connection.console.log(`[server] invokeCompiler: could not find 'scripts' folder for ${filePath}`);
+    return [];
+  }
+
+  connection.console.log(`[server] invokeCompiler: using scripts folder ${scriptsFolder}`);
+
   return new Promise((resolve) => {
-    const args = ["-csl", filePath];
+    const args = ["-csl", scriptsFolder];
     const cwd = path.dirname(compilerPath);
 
     const proc = childProcess.spawn(compilerPath, args, {
@@ -315,9 +378,13 @@ async function invokeCompiler(filePath: string): Promise<Diagnostic[]> {
       resolve([]);
     });
 
-    proc.on("close", (_code) => {
+    proc.on("close", (code) => {
       const allOutput = stdout + "\n" + stderr;
+      connection.console.log(`[server] compiler exit code: ${code}`);
+      connection.console.log(`[server] compiler stdout: ${stdout.slice(0, 1000)}`);
+      connection.console.log(`[server] compiler stderr: ${stderr.slice(0, 1000)}`);
       const diags = parseCompilerOutput(allOutput, filePath);
+      connection.console.log(`[server] parsed ${diags.length} diagnostics for ${filePath}`);
       resolve(diags);
     });
   });

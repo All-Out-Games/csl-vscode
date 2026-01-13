@@ -3,7 +3,7 @@
   "repository": "https://github.com/All-Out-Games/csl-vscode",
   "displayName": "CSL Language Tools",
   "description": "Basic language support for CSL (.csl): Go to Definition, Hover, Workspace Symbols.",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "publisher": "local",
   "private": false,
   "license": "UNLICENSED",
@@ -14,7 +14,10 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:csl"
+    "onLanguage:csl",
+    "onDebug",
+    "onDebugResolve:ao",
+    "onDebugDynamicConfigurations:ao"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -36,7 +39,94 @@
         "scopeName": "source.csl",
         "path": "./syntaxes/csl.tmLanguage.json"
       }
-    ]
+    ],
+    "debuggers": [
+      {
+        "type": "ao",
+        "label": "AO Debugger",
+        "languages": [
+          "csl"
+        ],
+        "program": "./out/debugAdapter.js",
+        "runtime": "node",
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "serverUrl"
+            ],
+            "properties": {
+              "serverUrl": {
+                "type": "string",
+                "description": "URL of the AO debug server",
+                "default": "http://localhost:3334"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically stop after launch",
+                "default": true
+              }
+            }
+          },
+          "attach": {
+            "required": [
+              "serverUrl"
+            ],
+            "properties": {
+              "serverUrl": {
+                "type": "string",
+                "description": "URL of the AO debug server",
+                "default": "http://localhost:3334"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "ao",
+            "request": "attach",
+            "name": "Attach to AO",
+            "serverUrl": "http://localhost:3334"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "AO: Attach",
+            "description": "Attach to a running AO debug server",
+            "body": {
+              "type": "ao",
+              "request": "attach",
+              "name": "Attach to AO",
+              "serverUrl": "http://localhost:${1:3334}"
+            }
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "ao.autoAttach",
+        "title": "AO: Auto Attach to Debug Server"
+      }
+    ],
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "ao-panel",
+          "title": "AO",
+          "icon": "$(debug)"
+        }
+      ]
+    },
+    "views": {
+      "ao-panel": [
+        {
+          "type": "webview",
+          "id": "ao.timeline",
+          "name": "Timeline",
+          "when": "ao.debugActive"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
@@ -47,16 +137,18 @@
     "publish:vsce": "vsce publish"
   },
   "dependencies": {
+    "@vscode/debugadapter": "^1.68.0",
+    "@vscode/debugprotocol": "^1.68.0",
     "fast-glob": "^3.3.2",
+    "vscode-languageclient": "^9.0.1",
     "vscode-languageserver": "^9.0.1",
     "vscode-languageserver-textdocument": "^1.0.11",
-    "vscode-uri": "^3.0.8",
-    "vscode-languageclient": "^9.0.1"
+    "vscode-uri": "^3.0.8"
   },
   "devDependencies": {
     "@types/node": "^20.11.30",
+    "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^3.5.0",
-    "typescript": "^5.6.3",
-    "vscode": "^1.1.37"
+    "typescript": "^5.6.3"
   }
 }

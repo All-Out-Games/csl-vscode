@@ -3,7 +3,7 @@
   "repository": "https://github.com/All-Out-Games/csl-vscode",
   "displayName": "CSL Language Tools",
   "description": "Basic language support for CSL (.csl): Go to Definition, Hover, Workspace Symbols.",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "publisher": "local",
   "private": false,
   "license": "UNLICENSED",

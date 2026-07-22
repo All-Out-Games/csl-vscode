@@ -1,26 +1,96 @@
 {
   "name": "csl-language-tools",
-  "repository": "https://github.com/All-Out-Games/csl-vscode",
-  "displayName": "CSL Language Tools",
-  "description": "Basic language support for CSL (.csl): Go to Definition, Hover, Workspace Symbols.",
-  "version": "0.0.5",
-  "publisher": "local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/All-Out-Games/csl-vscode.git"
+  },
+  "homepage": "https://github.com/All-Out-Games/csl-vscode#readme",
+  "bugs": {
+    "url": "https://github.com/All-Out-Games/csl-vscode/issues"
+  },
+  "displayName": "All Out CSL Language Tools",
+  "description": "CSL diagnostics, navigation, completion, refactoring, symbols, and semantic highlighting for All Out's game engine",
+  "version": "1.0.2",
+  "publisher": "AllOut",
+  "author": {
+    "name": "All Out Games Inc.",
+    "url": "https://allout.game"
+  },
   "private": false,
-  "license": "UNLICENSED",
+  "license": "SEE LICENSE IN LICENSE",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#F5C400",
+    "theme": "dark"
+  },
+  "pricing": "Free",
+  "preview": false,
+  "qna": "marketplace",
+  "badges": [
+    {
+      "url": "https://github.com/All-Out-Games/csl-vscode/actions/workflows/ci.yml/badge.svg",
+      "href": "https://github.com/All-Out-Games/csl-vscode/actions/workflows/ci.yml",
+      "description": "Build and package status"
+    }
+  ],
+  "keywords": [
+    "CSL",
+    "All Out",
+    "All Out Studio",
+    "language server",
+    "LSP",
+    "IntelliSense",
+    "compiler",
+    "game development"
+  ],
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.91.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Debuggers",
+    "Linters"
   ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "CSL analysis executes the configured AllOutClient compiler and is disabled until the workspace is trusted."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "CSL analysis requires a local filesystem project and compiler executable."
+    }
+  },
   "activationEvents": [
     "onLanguage:csl",
     "onDebug",
     "onDebugResolve:ao",
     "onDebugDynamicConfigurations:ao"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
+    "configuration": {
+      "title": "CSL Language Tools",
+      "properties": {
+        "csl.compiler.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to an analysis-enabled All Out client executable or macOS app bundle. When empty, the newest installed client is used."
+        },
+        "csl.analysis.debounceMs": {
+          "type": "number",
+          "default": 300,
+          "minimum": 100,
+          "maximum": 2000,
+          "scope": "window",
+          "description": "Delay after an edit before the compiler analyzes the current CSL project."
+        }
+      }
+    },
     "languages": [
       {
         "id": "csl",
@@ -47,7 +117,7 @@
         "languages": [
           "csl"
         ],
-        "program": "./out/debugAdapter.js",
+        "program": "./dist/debugAdapter.js",
         "runtime": "node",
         "configurationAttributes": {
           "launch": {
@@ -106,6 +176,18 @@
       {
         "command": "ao.autoAttach",
         "title": "AO: Auto Attach to Debug Server"
+      },
+      {
+        "command": "csl.selectCompiler",
+        "title": "CSL: Select Compiler"
+      },
+      {
+        "command": "csl.restartLanguageServer",
+        "title": "CSL: Restart Language Server"
+      },
+      {
+        "command": "csl.showOutput",
+        "title": "CSL: Show Language Server Output"
       }
     ],
     "viewsContainers": {
@@ -129,26 +211,42 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p . && tsc -p server",
-    "watch": "tsc -p . -w",
-    "watch:server": "tsc -p server -w",
-    "package": "vsce package",
-    "publish:vsce": "vsce publish"
-  },
-  "dependencies": {
-    "@vscode/debugadapter": "^1.68.0",
-    "@vscode/debugprotocol": "^1.68.0",
-    "fast-glob": "^3.3.2",
-    "vscode-languageclient": "^9.0.1",
-    "vscode-languageserver": "^9.0.1",
-    "vscode-languageserver-textdocument": "^1.0.11",
-    "vscode-uri": "^3.0.8"
+    "vscode:prepublish": "npm run build:production",
+    "check-types": "tsc -p . --noEmit && tsc -p server --noEmit",
+    "compile": "npm run check-types && node scripts/build.mjs",
+    "build:production": "npm run check-types && node scripts/build.mjs --production",
+    "build:claude-plugin": "npm run build:production && node scripts/build-claude-plugin.mjs",
+    "watch": "node scripts/build.mjs --watch",
+    "validate:release": "node scripts/validate-release.mjs",
+    "validate:claude-plugin": "node scripts/validate-claude-plugin.mjs",
+    "validate:claude-plugin:strict": "npm run validate:claude-plugin && claude plugin validate --strict claude-plugin && claude plugin validate --strict .",
+    "test": "npm run build:production && npm run test:platform && npm run test:eval-harness && node server/test/analyzer-concurrency.js && node server/test/integration.js && node server/test/large-project-smoke.js && npm run test:extension-host",
+    "test:ci": "npm run build:claude-plugin && npm run test:platform && npm run test:eval-harness && node server/test/protocol-smoke.js && npm run validate:claude-plugin && npm run test:extension-host && npm run validate:release",
+    "test:claude-plugin": "npm run build:claude-plugin && npm run validate:claude-plugin:strict && node server/test/claude-plugin-smoke.js",
+    "test:extension-host": "node scripts/run-extension-tests.mjs",
+    "test:analyzer": "npm run build:production && node server/test/analyzer-concurrency.js",
+    "test:integration": "npm run build:production && node server/test/integration.js",
+    "test:large-project": "npm run build:production && node server/test/large-project-smoke.js",
+    "test:platform": "node scripts/test-compiler-discovery.mjs",
+    "test:eval-harness": "node --test evals/claude-csl-lsp/check-csl.test.mjs",
+    "eval:claude-lsp": "npm run build:claude-plugin && node evals/claude-csl-lsp/run.mjs",
+    "package": "npm run validate:release && node scripts/package-vsix.mjs",
+    "package:open-vsx": "npm run validate:release && npm run build:production && node scripts/package-open-vsx.mjs",
+    "publish:vsce": "npm run validate:release && node scripts/publish-vsix.mjs"
   },
   "devDependencies": {
-    "@types/node": "^20.11.30",
-    "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "^3.5.0",
-    "typescript": "^5.6.3"
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.91.0",
+    "@vscode/debugadapter": "^1.68.0",
+    "@vscode/debugprotocol": "^1.68.0",
+    "@vscode/test-electron": "^3.0.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.28.1",
+    "fast-glob": "^3.3.3",
+    "typescript": "^5.9.3",
+    "vscode-languageclient": "^10.1.0",
+    "vscode-languageserver": "^10.1.0",
+    "vscode-languageserver-textdocument": "^1.0.13",
+    "vscode-uri": "^3.0.8"
   }
 }

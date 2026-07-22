@@ -102,17 +102,14 @@ export class DebugServerClient {
      * Connect to the debug server
      */
     async connect(): Promise<void> {
-        console.log(`[DebugServerClient] Connecting to ${this.serverUrl}`);
         await this.post('/connect', {});
         this.connected = true;
-        console.log('[DebugServerClient] Connected successfully');
     }
 
     /**
      * Resume execution (Play)
      */
     async resume(): Promise<void> {
-        console.log('[DebugServerClient] Resume requested');
         await this.post('/resume', {});
     }
 
@@ -120,7 +117,6 @@ export class DebugServerClient {
      * Pause execution
      */
     async pause(): Promise<void> {
-        console.log('[DebugServerClient] Pause requested');
         await this.post('/pause', {});
     }
 
@@ -128,7 +124,6 @@ export class DebugServerClient {
      * Step line (step over)
      */
     async stepLine(): Promise<void> {
-        console.log('[DebugServerClient] Step Line requested');
         await this.post('/step_line', {});
     }
 
@@ -136,7 +131,6 @@ export class DebugServerClient {
      * Step instruction (single CPU instruction)
      */
     async stepInstruction(): Promise<void> {
-        console.log('[DebugServerClient] Step Instruction requested');
         await this.post('/step_instruction', {});
     }
 
@@ -144,7 +138,6 @@ export class DebugServerClient {
      * Step into (enter function)
      */
     async stepIn(): Promise<void> {
-        console.log('[DebugServerClient] Step In requested');
         await this.post('/step_in', {});
     }
 
@@ -152,7 +145,6 @@ export class DebugServerClient {
      * Step out (exit function)
      */
     async stepOut(): Promise<void> {
-        console.log('[DebugServerClient] Step Out requested');
         await this.post('/step_out', {});
     }
 
@@ -160,7 +152,6 @@ export class DebugServerClient {
      * Step one game frame
      */
     async stepGameFrame(): Promise<void> {
-        console.log('[DebugServerClient] Step Game Frame requested');
         await this.post('/step_game_frame', {});
     }
 
@@ -168,7 +159,6 @@ export class DebugServerClient {
      * Get the current stack trace
      */
     async getStackTrace(): Promise<StackTraceResponse> {
-        console.log('[DebugServerClient] Getting stack trace');
         return await this.get('/stack_trace') as StackTraceResponse;
     }
 
@@ -176,7 +166,6 @@ export class DebugServerClient {
      * Get scopes for a stack frame
      */
     async getScopes(frameId: number): Promise<ScopesResponse> {
-        console.log(`[DebugServerClient] Getting scopes for frame ${frameId}`);
         return await this.get(`/scopes?frame=${frameId}`) as ScopesResponse;
     }
 
@@ -184,7 +173,6 @@ export class DebugServerClient {
      * Get variables in a scope
      */
     async getVariables(scopeId: number): Promise<VariablesResponse> {
-        console.log(`[DebugServerClient] Getting variables for scope ${scopeId}`);
         return await this.get(`/variables?scope=${scopeId}`) as VariablesResponse;
     }
 
@@ -200,7 +188,6 @@ export class DebugServerClient {
      */
     async setBreakpoints(file: string, breakpoints: BreakpointRequest[]): Promise<SetBreakpointsResponse> {
         const sourcePath = this.normalizeSourcePath(file);
-        console.log(`[DebugServerClient] Setting ${breakpoints.length} breakpoints in ${sourcePath}`);
         const request: SetBreakpointsRequest = { source: { path: sourcePath }, breakpoints };
         return await this.post('/breakpoints', request as unknown as Record<string, unknown>) as SetBreakpointsResponse;
     }
@@ -209,7 +196,6 @@ export class DebugServerClient {
      * Start timeline recording
      */
     async timelineStart(): Promise<void> {
-        console.log('[DebugServerClient] Timeline start requested');
         await this.post('/timeline/start', {});
     }
 
@@ -217,7 +203,6 @@ export class DebugServerClient {
      * Stop timeline recording
      */
     async timelineStop(): Promise<void> {
-        console.log('[DebugServerClient] Timeline stop requested');
         await this.post('/timeline/stop', {});
     }
 
@@ -225,7 +210,6 @@ export class DebugServerClient {
      * Rewind timeline to a specific frame
      */
     async timelineRewind(frame: number): Promise<void> {
-        console.log(`[DebugServerClient] Timeline rewind to frame ${frame}`);
         await this.post('/timeline/rewind', { frame });
     }
 
@@ -233,7 +217,6 @@ export class DebugServerClient {
      * Step back one frame in the timeline
      */
     async timelineStepBack(): Promise<void> {
-        console.log('[DebugServerClient] Timeline step back requested');
         await this.post('/timeline/step_back', {});
     }
 
@@ -241,7 +224,6 @@ export class DebugServerClient {
      * Step forward one frame in the timeline
      */
     async timelineStepForward(): Promise<void> {
-        console.log('[DebugServerClient] Timeline step forward requested');
         await this.post('/timeline/step_forward', {});
     }
 
@@ -249,7 +231,6 @@ export class DebugServerClient {
      * Fork and resume from current timeline position
      */
     async timelineResume(): Promise<void> {
-        console.log('[DebugServerClient] Timeline resume requested');
         await this.post('/timeline/resume', {});
     }
 
@@ -265,9 +246,7 @@ export class DebugServerClient {
      * Note: Server detects disconnection via lockfile staleness
      */
     disconnect(): void {
-        console.log('[DebugServerClient] Disconnecting');
         this.connected = false;
-        console.log('[DebugServerClient] Disconnected');
     }
 
     /**
@@ -282,7 +261,6 @@ export class DebugServerClient {
      */
     private async get(endpoint: string): Promise<unknown> {
         const url = `${this.serverUrl}${endpoint}`;
-        console.log(`[DebugServerClient] GET ${url}`);
 
         try {
             const response = await fetch(url, {
@@ -308,7 +286,6 @@ export class DebugServerClient {
      */
     private async post(endpoint: string, body: Record<string, unknown>): Promise<unknown> {
         const url = `${this.serverUrl}${endpoint}`;
-        console.log(`[DebugServerClient] POST ${url}`, body);
 
         try {
             const response = await fetch(url, {

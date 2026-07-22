@@ -4,46 +4,146 @@
   "scopeName": "source.csl",
   "patterns": [
     {
-      "name": "comment.line.double-slash.csl",
-      "match": "//.*$"
+      "include": "#comments"
     },
     {
-      "name": "string.quoted.double.csl",
-      "begin": "\"",
-      "end": "\"",
-      "patterns": [
-        {
-          "name": "constant.character.escape.csl",
-          "match": "\\\\."
-        }
-      ]
+      "include": "#strings"
+    },
+    {
+      "name": "entity.name.function.csl",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*::\\s*(?:proc|method)\\b)"
+    },
+    {
+      "name": "entity.name.type.csl",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*::\\s*(?:class|struct|enum|bit_field)\\b)"
     },
     {
       "name": "keyword.control.csl",
-      "match": "\\b(if|else|for|while|return|defer|break|continue)\\b"
+      "match": "\\b(?:break|case|continue|defer|else|for|foreach|give|if|return|switch|while)\\b"
     },
     {
-      "name": "storage.type.csl",
-      "match": "\\b(struct|class|enum|union|proc|method)\\b"
+      "name": "keyword.declaration.csl",
+      "match": "\\b(?:bit_field|class|enum|method|proc|struct)\\b"
+    },
+    {
+      "name": "keyword.other.csl",
+      "match": "\\b(?:cast|dynamic_new|import|new|ref|using)\\b"
     },
     {
       "name": "keyword.other.directive.csl",
-      "match": "#\\w+"
+      "match": "#[A-Za-z_][A-Za-z0-9_]*"
+    },
+    {
+      "name": "storage.modifier.annotation.csl",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*"
+    },
+    {
+      "name": "constant.language.csl",
+      "match": "\\b(?:false|null|true)\\b"
+    },
+    {
+      "name": "support.type.builtin.csl",
+      "match": "\\b(?:any|bool|f32|f64|float|int|s8|s16|s32|s64|string|typeid|u8|u16|u32|u64|uint|v2|v3|v4)\\b"
     },
     {
       "name": "constant.numeric.csl",
-      "match": "\\b\\d+(\\.\\d+)?\\b"
+      "match": "(?<![A-Za-z_])(?:0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0[bB][01](?:_?[01])*|(?:\\d(?:_?\\d)*)?(?:\\.\\d(?:_?\\d)*)|\\d(?:_?\\d)*)(?:[eE][+-]?\\d(?:_?\\d)*)?(?:u8|u16|u32|u64|s8|s16|s32|s64|f32|f64)?\\b"
+    },
+    {
+      "name": "keyword.operator.csl",
+      "match": "(?:\\.\\*|\\.\\{|\\.\\.<|\\.\\.|->|<<=|>>=|\\|\\|=|&&=|==|!=|<=|>=|<<|>>|\\|\\||&&|\\+=|-=|\\*=|/=|%=|\\|=|\\^=|&=|[=+\\-*/%|^&!<>~?:$])"
     }
-  ]
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.csl",
+          "begin": "//",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.csl"
+            }
+          },
+          "end": "$"
+        },
+        {
+          "name": "comment.block.csl",
+          "begin": "/\\*",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.csl"
+            }
+          },
+          "end": "\\*/",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.csl"
+            }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.csl",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.csl"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.csl"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.csl",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.csl",
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.csl"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.csl"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.csl",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.interpolated.csl",
+          "begin": "`",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.csl"
+            }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.csl"
+            }
+          }
+        }
+      ]
+    }
+  }
 }
-
-
-
-
-
-
-
-
-
-
-

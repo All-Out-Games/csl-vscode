@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "all-out-games",
+  "owner": {
+    "name": "All Out Games Inc.",
+    "email": "help@allout.game"
+  },
+  "metadata": {
+    "description": "Official All Out Games developer tooling for Claude Code.",
+    "version": "1.0.2"
+  },
+  "plugins": [
+    {
+      "name": "csl-lsp",
+      "description": "Compiler-backed CSL diagnostics and code intelligence for Claude Code.",
+      "version": "1.0.2",
+      "author": {
+        "name": "All Out Games Inc.",
+        "email": "help@allout.game"
+      },
+      "source": "./claude-plugin",
+      "category": "development",
+      "strict": true,
+      "homepage": "https://github.com/All-Out-Games/csl-vscode"
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_marketplace:
+        description: Publish the validated package to the Visual Studio Marketplace
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run test:ci
+      - run: npm run package
+      - run: npm run package:open-vsx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: csl-language-tools-marketplace-universal
+          path: "csl-language-tools-universal-*.vsix"
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: csl-language-tools-open-vsx-universal
+          path: "csl-language-tools-open-vsx-universal-*.vsix"
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: csl-lsp-claude-plugin
+          path: claude-plugin
+          if-no-files-found: error
+      - name: Publish to Visual Studio Marketplace
+        if: ${{ inputs.publish_marketplace }}
+        run: npm run publish:vsce
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}

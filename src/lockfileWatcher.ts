@@ -21,7 +21,7 @@ export interface LockfileWatcherEvents {
 /**
  * Watches the debug server lockfile for auto-attach and keep-alive monitoring.
  * 
- * Lockfile location: %APPDATA%/AllOut/debug.lock
+ * Lockfile location: project root or the platform's AllOut application-data directory
  * Lockfile format:
  *   Line 1: port number
  *   Line 2: epoch keepalive timestamp (milliseconds)
@@ -61,19 +61,45 @@ export class LockfileWatcher extends EventEmitter {
     /**
      * Get the lockfile search paths.
      * Priority:
-     * - Workspace root (debug.lock next to the project)
-     * - Legacy location: %APPDATA%/AllOut/debug.lock
+     * - Workspace root (ao_debug.lock next to the project)
+     * - Platform application data (ao_debug.lock)
+     * - Legacy debug.lock locations
      */
     private getLockfilePaths(workspaceRoot?: string): string[] {
         const paths: string[] = [];
 
         if (workspaceRoot) {
+            paths.push(path.join(workspaceRoot, 'ao_debug.lock'));
             paths.push(path.join(workspaceRoot, 'debug.lock'));
         }
 
-        const appData = process.env.APPDATA || process.env.HOME || '';
+        const home = process.env.HOME || '';
+        const appData = process.platform === 'darwin'
+            ? (home ? path.join(home, 'Library', 'Application Support') : '')
+            : (process.env.APPDATA || home);
         if (appData) {
+            paths.push(path.join(appData, 'AllOut', 'ao_debug.lock'));
             paths.push(path.join(appData, 'AllOut', 'debug.lock'));
+        }
+
+        if (process.platform === 'darwin') {
+            const applicationDirs = ['/Applications'];
+            if (home) applicationDirs.push(path.join(home, 'Applications'));
+            for (const applicationDir of applicationDirs) {
+                for (const bundleName of ['AllOutEditor.app', 'All Out Editor.app', 'All Out.app']) {
+                    const resources = path.join(
+                        applicationDir,
+                        bundleName,
+                        'Contents',
+                        'Helpers',
+                        'AllOutClient.app',
+                        'Contents',
+                        'Resources',
+                    );
+                    paths.push(path.join(resources, 'ao_debug.lock'));
+                    paths.push(path.join(resources, 'debug.lock'));
+                }
+            }
         }
 
         return paths;
@@ -203,4 +229,3 @@ export class LockfileWatcher extends EventEmitter {
         return this.lastKnownInfo;
     }
 }
-

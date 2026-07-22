@@ -1,435 +1,70 @@
 import * as fs from "fs/promises";
-import * as fsSync from "fs";
 import * as path from "path";
-import * as os from "os";
-import * as childProcess from "child_process";
-import fg from "fast-glob";
 import {
+  CompletionItem,
+  CompletionItemKind,
+  CompletionParams,
   createConnection,
   Definition,
-  DidChangeConfigurationNotification,
   Diagnostic,
   DiagnosticSeverity,
+  DidChangeConfigurationNotification,
+  DocumentSymbolParams,
   Hover,
   InitializeParams,
   InitializeResult,
   Location,
   Position,
+  PrepareRenameParams,
   ProposedFeatures,
   Range,
-  CompletionItem,
-  CompletionItemKind,
-  CompletionParams,
+  ReferenceParams,
+  RenameParams,
   SemanticTokens,
   SemanticTokensBuilder,
   SemanticTokensLegend,
+  SignatureHelp,
+  SignatureHelpParams,
   SymbolInformation,
   SymbolKind,
   TextDocumentPositionParams,
   TextDocumentSyncKind,
   TextDocuments,
+  WorkspaceEdit,
   WorkspaceSymbolParams,
 } from "vscode-languageserver/node";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { URI } from "vscode-uri";
-
-type CslSymbol = {
-  name: string;
-  kind: SymbolKind;
-  location: Location;
-  detail?: string;
-};
+import {
+  AnalysisDeclaration,
+  AnalysisOccurrence,
+  AnalysisSnapshot,
+  CompilerAnalyzer,
+} from "./compilerAnalyzer";
+import {
+  compilerResourcesDirectory,
+  findNewestInstalledCompiler,
+  resolveCompilerPath,
+} from "./compilerDiscovery";
 
 const connection = createConnection(ProposedFeatures.all);
 const documents = new TextDocuments(TextDocument);
 
 let workspaceFolders: string[] = [];
-
-//
-// Diagnostics (error squigglies)
-//
-
-type OpenDelim = {
-  ch: "{" | "(" | "[";
-  line: number;
-  col: number;
-};
-
-function openingForClosing(ch: string): "{" | "(" | "[" | null {
-  switch (ch) {
-    case "}":
-      return "{";
-    case ")":
-      return "(";
-    case "]":
-      return "[";
-    default:
-      return null;
-  }
-}
-
-function matchesPair(open: string, close: string): boolean {
-  return (
-    (open === "{" && close === "}") ||
-    (open === "(" && close === ")") ||
-    (open === "[" && close === "]")
-  );
-}
-
-function diagnosticAt(line: number, col: number, message: string): Diagnostic {
-  return {
-    severity: DiagnosticSeverity.Error,
-    range: Range.create(Position.create(line, col), Position.create(line, col + 1)),
-    message,
-    source: "csl",
-  };
-}
-
-function computeDiagnostics(text: string): Diagnostic[] {
-  const diags: Diagnostic[] = [];
-  const lines = text.split(/\r?\n/);
-  const stack: OpenDelim[] = [];
-
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex] ?? "";
-    let i = 0;
-
-    while (i < line.length) {
-      const ch = line[i] ?? "";
-
-      // Line comment
-      if (ch === "/" && line[i + 1] === "/") break;
-
-      // String literal (single-line). Supports escapes \" and \\.
-      if (ch === '"') {
-        const start = i;
-        i++;
-        let closed = false;
-        while (i < line.length) {
-          const c = line[i] ?? "";
-          if (c === "\\" && i + 1 < line.length) {
-            i += 2;
-            continue;
-          }
-          if (c === '"') {
-            i++;
-            closed = true;
-            break;
-          }
-          i++;
-        }
-        if (!closed) {
-          diags.push(diagnosticAt(lineIndex, start, 'Unterminated string literal (missing closing ")'));
-          // Stop scanning this line to avoid noisy follow-on errors.
-          break;
-        }
-        continue;
-      }
-
-      // Delimiters
-      if (ch === "{" || ch === "(" || ch === "[") {
-        stack.push({ ch: ch as OpenDelim["ch"], line: lineIndex, col: i });
-        i++;
-        continue;
-      }
-
-      if (ch === "}" || ch === ")" || ch === "]") {
-        const expectedOpen = openingForClosing(ch);
-        const top = stack[stack.length - 1];
-        if (!top || !expectedOpen) {
-          diags.push(diagnosticAt(lineIndex, i, `Unexpected '${ch}'`));
-          i++;
-          continue;
-        }
-
-        if (!matchesPair(top.ch, ch)) {
-          diags.push(
-            diagnosticAt(
-              lineIndex,
-              i,
-              `Mismatched closing '${ch}' (expected '${top.ch === "{" ? "}" : top.ch === "(" ? ")" : "]"}')`,
-            ),
-          );
-          // Recovery: pop one level to reduce cascading errors.
-          stack.pop();
-          i++;
-          continue;
-        }
-
-        stack.pop();
-        i++;
-        continue;
-      }
-
-      i++;
-    }
-  }
-
-  // Any remaining openings are unclosed.
-  for (const o of stack) {
-    diags.push(diagnosticAt(o.line, o.col, `Unclosed '${o.ch}'`));
-  }
-
-  return diags;
-}
-
-//
-// Real compiler integration for diagnostics
-//
-
+let configuredCompilerPath: string | undefined;
 let cachedCompilerPath: string | null = null;
 let lastCompilerCheck = 0;
-const COMPILER_CHECK_INTERVAL_MS = 60_000; // Re-check every 60 seconds
+let analyzer: CompilerAnalyzer;
+let lastAnalyzerFailure = "";
+let analysisDebounceMs = 300;
+let supportsDynamicConfiguration = false;
 
-async function findNewestCompiler(): Promise<string | null> {
-  // On Windows: %APPDATA%/AllOut/*/AllOutClient.exe
-  // On other platforms this won't work, but CSL is Windows-focused for now.
-  const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
-  const allOutDir = path.join(appData, "AllOut");
-
-  try {
-    const entries = await fs.readdir(allOutDir, { withFileTypes: true });
-    const candidates: { exePath: string; mtime: number }[] = [];
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const exePath = path.join(allOutDir, entry.name, "AllOutClient.exe");
-      try {
-        const stat = await fs.stat(exePath);
-        if (stat.isFile()) {
-          candidates.push({ exePath, mtime: stat.mtimeMs });
-        }
-      } catch {
-        // exe doesn't exist in this folder, skip
-      }
-    }
-
-    if (candidates.length === 0) return null;
-
-    // Pick newest by mtime
-    candidates.sort((a, b) => b.mtime - a.mtime);
-    return candidates[0]!.exePath;
-  } catch (err) {
-    connection.console.log(`[server] findNewestCompiler error: ${String(err)}`);
-    return null;
-  }
-}
-
-async function getCompilerPath(): Promise<string | null> {
-  const now = Date.now();
-  if (cachedCompilerPath && now - lastCompilerCheck < COMPILER_CHECK_INTERVAL_MS) {
-    return cachedCompilerPath;
-  }
-
-  cachedCompilerPath = await findNewestCompiler();
-  lastCompilerCheck = now;
-
-  if (cachedCompilerPath) {
-    connection.console.log(`[server] using compiler: ${cachedCompilerPath}`);
-  } else {
-    connection.console.log("[server] no AllOutClient.exe found");
-  }
-
-  return cachedCompilerPath;
-}
-
-function parseCompilerOutput(output: string, targetFilePath: string): Diagnostic[] {
-  const diags: Diagnostic[] = [];
-  const lines = output.split(/\r?\n/);
-
-  // Format 1: "C:\path\to\file.csl(14,1): Error: Expected '(', got '}'."
-  // Format 2: "(14,1): Error: message" (no file path prefix - assume target file)
-  const errorWithPathRe = /^(.+?)\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
-  const errorNoPathRe = /^\((\d+),(\d+)\):\s*(Error|Warning|Info):\s*(.*)$/i;
-
-  connection.console.log(`[server] parseCompilerOutput: target=${targetFilePath}, lines=${lines.length}`);
-
-  for (const line of lines) {
-    let filePath: string;
-    let lineNum: number;
-    let colNum: number;
-    let severityStr: string;
-    let message: string;
-
-    // Try format with file path first
-    const mWithPath = line.match(errorWithPathRe);
-    if (mWithPath) {
-      filePath = mWithPath[1] ?? "";
-      lineNum = parseInt(mWithPath[2] ?? "1", 10) - 1;
-      colNum = parseInt(mWithPath[3] ?? "1", 10) - 1;
-      severityStr = (mWithPath[4] ?? "error").toLowerCase();
-      message = mWithPath[5] ?? "";
-    } else {
-      // Try format without file path
-      const mNoPath = line.match(errorNoPathRe);
-      if (mNoPath) {
-        filePath = targetFilePath; // Assume it's for the target file
-        lineNum = parseInt(mNoPath[1] ?? "1", 10) - 1;
-        colNum = parseInt(mNoPath[2] ?? "1", 10) - 1;
-        severityStr = (mNoPath[3] ?? "error").toLowerCase();
-        message = mNoPath[4] ?? "";
-      } else {
-        // Log non-empty lines that didn't match - helps identify format differences
-        if (line.trim().length > 0) {
-          connection.console.log(`[server] parseCompilerOutput: no match for line: ${line.slice(0, 200)}`);
-        }
-        continue;
-      }
-    }
-
-    // Handle (0,0) as line 0 col 0 (beginning of file)
-    if (lineNum < 0) lineNum = 0;
-    if (colNum < 0) colNum = 0;
-
-    // Only show diagnostics for the file we compiled (not imported files for now)
-    const normalizedTarget = path.normalize(targetFilePath).toLowerCase();
-    const normalizedFile = path.normalize(filePath).toLowerCase();
-    connection.console.log(`[server] parseCompilerOutput: matched error in file=${normalizedFile}`);
-    connection.console.log(`[server] parseCompilerOutput: target file=${normalizedTarget}`);
-    if (normalizedFile !== normalizedTarget) {
-      connection.console.log(`[server] parseCompilerOutput: SKIPPED - path mismatch`);
-      continue;
-    }
-    connection.console.log(`[server] parseCompilerOutput: ADDED diagnostic: ${message}`);
-
-    let severity: DiagnosticSeverity;
-    switch (severityStr) {
-      case "warning":
-        severity = DiagnosticSeverity.Warning;
-        break;
-      case "info":
-        severity = DiagnosticSeverity.Information;
-        break;
-      default:
-        severity = DiagnosticSeverity.Error;
-    }
-
-    diags.push({
-      severity,
-      range: Range.create(
-        Position.create(lineNum, colNum),
-        Position.create(lineNum, colNum + 1),
-      ),
-      message,
-      source: "csl-compiler",
-    });
-  }
-
-  return diags;
-}
-
-function findScriptsFolder(filePath: string): string | null {
-  // Walk up the directory tree to find a folder named "scripts"
-  let current = path.dirname(filePath);
-  const root = path.parse(current).root;
-
-  while (current !== root) {
-    const folderName = path.basename(current);
-    if (folderName.toLowerCase() === "scripts") {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  return null;
-}
-
-async function invokeCompiler(filePath: string): Promise<Diagnostic[]> {
-  const compilerPath = await getCompilerPath();
-  if (!compilerPath) {
-    // Fall back to text-based diagnostics if no compiler found
-    return [];
-  }
-
-  // Compiler expects the "scripts" folder, not the individual file
-  const scriptsFolder = findScriptsFolder(filePath);
-  if (!scriptsFolder) {
-    connection.console.log(`[server] invokeCompiler: could not find 'scripts' folder for ${filePath}`);
-    return [];
-  }
-
-  connection.console.log(`[server] invokeCompiler: using scripts folder ${scriptsFolder}`);
-
-  return new Promise((resolve) => {
-    const args = ["-csl", scriptsFolder];
-    const cwd = path.dirname(compilerPath);
-
-    const proc = childProcess.spawn(compilerPath, args, {
-      cwd,
-      windowsHide: true,
-      timeout: 30_000, // 30 second timeout
-    });
-
-    let stdout = "";
-    let stderr = "";
-
-    proc.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
-    });
-
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
-    });
-
-    proc.on("error", (err) => {
-      connection.console.log(`[server] compiler spawn error: ${String(err)}`);
-      resolve([]);
-    });
-
-    proc.on("close", (code) => {
-      const allOutput = stdout + "\n" + stderr;
-      connection.console.log(`[server] compiler exit code: ${code}`);
-      connection.console.log(`[server] compiler stdout: ${stdout.slice(0, 1000)}`);
-      connection.console.log(`[server] compiler stderr: ${stderr.slice(0, 1000)}`);
-      const diags = parseCompilerOutput(allOutput, filePath);
-      connection.console.log(`[server] parsed ${diags.length} diagnostics for ${filePath}`);
-      resolve(diags);
-    });
-  });
-}
-
-// Debounce validation to avoid hammering the compiler on every keystroke
-const pendingValidations = new Map<string, NodeJS.Timeout>();
-const DEBOUNCE_MS = 500;
-
-async function validateTextDocumentWithCompiler(doc: TextDocument) {
-  const uri = doc.uri;
-  const fsPath = URI.parse(uri).fsPath;
-
-  // Clear any pending validation for this document
-  const existing = pendingValidations.get(uri);
-  if (existing) clearTimeout(existing);
-
-  pendingValidations.set(
-    uri,
-    setTimeout(async () => {
-      pendingValidations.delete(uri);
-
-      // Try real compiler first
-      const compilerDiags = await invokeCompiler(fsPath);
-
-      if (compilerDiags.length > 0 || cachedCompilerPath) {
-        // Use compiler diagnostics (even if empty, compiler ran successfully)
-        connection.sendDiagnostics({ uri, diagnostics: compilerDiags });
-      } else {
-        // Fall back to text-based scanner
-        const textDiags = computeDiagnostics(doc.getText());
-        connection.sendDiagnostics({ uri, diagnostics: textDiags });
-      }
-    }, DEBOUNCE_MS),
-  );
-}
-
-function validateTextDocument(doc: TextDocument) {
-  // Kick off async validation (debounced)
-  validateTextDocumentWithCompiler(doc);
-}
-
-//
-// Semantic tokens (syntax highlighting via LSP)
-//
+const latestSnapshots = new Map<string, AnalysisSnapshot>();
+const semanticSnapshots = new Map<string, AnalysisSnapshot>();
+const pendingAnalysis = new Map<string, Promise<AnalysisSnapshot | null>>();
+const analysisTimers = new Map<string, NodeJS.Timeout>();
+const analysisRevisions = new Map<string, number>();
+const publishedDiagnosticUris = new Map<string, Set<string>>();
 
 const semanticTokenTypes = [
   "comment",
@@ -441,57 +76,40 @@ const semanticTokenTypes = [
   "variable",
   "property",
 ] as const;
-
 type SemanticTokenType = (typeof semanticTokenTypes)[number];
-
 const semanticLegend: SemanticTokensLegend = {
   tokenTypes: [...semanticTokenTypes],
   tokenModifiers: [],
 };
 
-type RawToken = {
-  line: number;
-  start: number;
-  length: number;
-  type: SemanticTokenType;
-};
-
-function isIdentStart(ch: string): boolean {
-  return /[A-Za-z_]/.test(ch);
-}
-
-function isIdentChar(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch);
-}
-
-function isDigit(ch: string): boolean {
-  return /[0-9]/.test(ch);
-}
-
-const keywordSet = new Set([
+const keywords = new Set([
   "if",
   "else",
   "for",
   "while",
   "return",
+  "give",
   "defer",
   "break",
   "continue",
   "switch",
   "case",
   "default",
-  "foreach",
-  "in",
   "using",
   "ref",
   "true",
   "false",
   "null",
+  "import",
+  "new",
+  "class",
+  "struct",
+  "enum",
+  "bit_field",
+  "proc",
+  "method",
 ]);
-
-const typeKeywordSet = new Set(["struct", "class", "enum", "union", "proc", "method"]);
-
-const builtinTypeSet = new Set([
+const builtinTypes = new Set([
   "int",
   "uint",
   "bool",
@@ -510,560 +128,685 @@ const builtinTypeSet = new Set([
   "u16",
   "u32",
   "u64",
-  "b8",
-  "b16",
-  "b32",
-  "b64",
   "f32",
   "f64",
 ]);
 
-function addToken(
-  byKey: Map<string, RawToken>,
-  line: number,
-  start: number,
-  length: number,
-  type: SemanticTokenType,
-) {
-  if (length <= 0) return;
-  const key = `${line}:${start}:${length}`;
-  byKey.set(key, { line, start, length, type });
+function normalized(file: string): string {
+  return path.resolve(file);
 }
 
-function tokenizeCsl(text: string): RawToken[] {
-  const tokenByKey = new Map<string, RawToken>();
-  const lines = text.split(/\r?\n/);
+function pathKey(file: string): string {
+  const value = normalized(file);
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
 
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex] ?? "";
-    let i = 0;
+function isInside(file: string, root: string): boolean {
+  const relative = path.relative(root, file);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
 
-    while (i < line.length) {
-      const ch = line[i] ?? "";
+async function findNewestCompiler(): Promise<string | null> {
+  const explicit = process.env.CSL_COMPILER_PATH || configuredCompilerPath;
+  if (explicit) {
+    const resolved = await resolveCompilerPath(explicit);
+    if (resolved) return resolved;
+    connection.console.error(`[server] configured compiler is not executable: ${explicit}`);
+  }
 
-      // Line comment (//...) if not inside string (we're not tracking multi-line strings)
-      if (ch === "/" && line[i + 1] === "/") {
-        addToken(tokenByKey, lineIndex, i, line.length - i, "comment");
-        break;
-      }
+  const now = Date.now();
+  if (cachedCompilerPath && now - lastCompilerCheck < 60_000) return cachedCompilerPath;
+  lastCompilerCheck = now;
 
-      // String literal ("..."), supports escapes \" and \\
-      if (ch === '"') {
-        const start = i;
-        i++; // skip opening quote
-        while (i < line.length) {
-          const c = line[i] ?? "";
-          if (c === "\\" && i + 1 < line.length) {
-            i += 2;
-            continue;
-          }
-          if (c === '"') {
-            i++;
-            break;
-          }
-          i++;
-        }
-        addToken(tokenByKey, lineIndex, start, i - start, "string");
+  cachedCompilerPath = await findNewestInstalledCompiler();
+
+  if (cachedCompilerPath) {
+    connection.console.log(`[server] compiler: ${cachedCompilerPath}`);
+  }
+  return cachedCompilerPath;
+}
+
+async function projectRootForFile(file: string): Promise<string> {
+  let current = path.dirname(normalized(file));
+  const volumeRoot = path.parse(current).root;
+  while (current !== volumeRoot) {
+    if (path.basename(current).toLowerCase() === "scripts") return current;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  const workspace = workspaceFolders
+    .filter((folder) => isInside(file, folder))
+    .sort((a, b) => b.length - a.length)[0];
+  return workspace ?? path.dirname(normalized(file));
+}
+
+async function projectRootsForWorkspaces(): Promise<string[]> {
+  const roots: string[] = [];
+  for (const workspace of workspaceFolders) {
+    const scripts = path.join(workspace, "scripts");
+    try {
+      if ((await fs.stat(scripts)).isDirectory()) {
+        roots.push(normalized(scripts));
         continue;
       }
-
-      // Preprocessor-like directives (#foo)
-      if (ch === "#") {
-        const start = i;
-        i++;
-        while (i < line.length && isIdentChar(line[i] ?? "")) i++;
-        addToken(tokenByKey, lineIndex, start, i - start, "keyword");
-        continue;
-      }
-
-      // Number literal
-      if (isDigit(ch)) {
-        const start = i;
-        i++;
-        while (i < line.length && isDigit(line[i] ?? "")) i++;
-        if (line[i] === "." && isDigit(line[i + 1] ?? "")) {
-          i++; // dot
-          while (i < line.length && isDigit(line[i] ?? "")) i++;
-        }
-        addToken(tokenByKey, lineIndex, start, i - start, "number");
-        continue;
-      }
-
-      // Identifier / keyword
-      if (isIdentStart(ch)) {
-        const start = i;
-        i++;
-        while (i < line.length && isIdentChar(line[i] ?? "")) i++;
-        const word = line.slice(start, i);
-
-        // Determine context for property/method-ish tokens.
-        const prevChar = start > 0 ? (line[start - 1] ?? "") : "";
-        const prevPrevChar = start > 1 ? (line[start - 2] ?? "") : "";
-        const isProperty = prevChar === ".";
-        const isMethod = prevChar === ">" && prevPrevChar === "-"; // '->foo'
-
-        if (typeKeywordSet.has(word) || builtinTypeSet.has(word)) {
-          addToken(tokenByKey, lineIndex, start, i - start, "type");
-        } else if (keywordSet.has(word)) {
-          addToken(tokenByKey, lineIndex, start, i - start, "keyword");
-        } else if (isProperty) {
-          addToken(tokenByKey, lineIndex, start, i - start, "property");
-        } else if (isMethod) {
-          addToken(tokenByKey, lineIndex, start, i - start, "function");
-        } else {
-          addToken(tokenByKey, lineIndex, start, i - start, "variable");
-        }
-        continue;
-      }
-
-      i++;
+    } catch {
+      // A workspace may itself be a CSL source root.
     }
+    roots.push(normalized(workspace));
   }
-
-  // Overlay declaration tokens with higher fidelity (function/type names on 'Foo :: proc|method|struct|class|...')
-  const decls = parseSymbolsFromText("file://semantic-tokens", text);
-  for (const d of decls) {
-    const r = d.location.range;
-    const line = r.start.line;
-    const start = r.start.character;
-    const length = Math.max(0, r.end.character - r.start.character);
-    if (length <= 0) continue;
-    const declType: SemanticTokenType =
-      d.kind === SymbolKind.Function ? "function" : "type";
-    addToken(tokenByKey, line, start, length, declType);
-  }
-
-  const tokens = [...tokenByKey.values()];
-  tokens.sort((a, b) => (a.line - b.line) || (a.start - b.start) || (a.length - b.length));
-  return tokens;
+  return [...new Map(roots.map((root) => [pathKey(root), root])).values()];
 }
 
-function buildSemanticTokens(text: string): SemanticTokens {
-  const builder = new SemanticTokensBuilder();
-  const tokens = tokenizeCsl(text);
-  const typeIndex = new Map<string, number>(
-    semanticLegend.tokenTypes.map((t, idx) => [t, idx]),
+function rawPosition(line: number, character: number): Position {
+  return Position.create(Math.max(0, line - 1), Math.max(0, character - 1));
+}
+
+function declarationRange(declaration: AnalysisDeclaration): Range {
+  return Range.create(
+    rawPosition(declaration.line, declaration.character),
+    rawPosition(declaration.line, declaration.endCharacter),
   );
-
-  for (const t of tokens) {
-    const idx = typeIndex.get(t.type);
-    if (idx === undefined) continue;
-    builder.push(t.line, t.start, t.length, idx, 0);
-  }
-
-  return builder.build();
 }
 
-// Per-document symbol cache.
-const symbolsByUri = new Map<string, CslSymbol[]>();
-
-// Global name -> symbol(s) index (rebuilt whenever symbolsByUri changes).
-let symbolsByName = new Map<string, CslSymbol[]>();
-
-function rebuildNameIndex() {
-  const next = new Map<string, CslSymbol[]>();
-  for (const syms of symbolsByUri.values()) {
-    for (const s of syms) {
-      const arr = next.get(s.name) ?? [];
-      arr.push(s);
-      next.set(s.name, arr);
-    }
-  }
-  symbolsByName = next;
-}
-
-connection.console.log("[server] starting CSL language server…");
-
-function positionInRange(pos: Position, range: Range): boolean {
-  const afterStart =
-    pos.line > range.start.line ||
-    (pos.line === range.start.line && pos.character >= range.start.character);
-  const beforeEnd =
-    pos.line < range.end.line ||
-    (pos.line === range.end.line && pos.character <= range.end.character);
-  return afterStart && beforeEnd;
-}
-
-function wordAt(text: string, position: Position): { word: string; range: Range } | null {
-  const lines = text.split(/\r?\n/);
-  const line = lines[position.line];
-  if (line === undefined) return null;
-
-  const isWord = (ch: string) => /[A-Za-z0-9_]/.test(ch);
-  let start = position.character;
-  let end = position.character;
-
-  if (start > 0 && !isWord(line[start]) && isWord(line[start - 1])) {
-    start -= 1;
-    end -= 1;
-  }
-
-  while (start > 0 && isWord(line[start - 1])) start--;
-  while (end < line.length && isWord(line[end])) end++;
-
-  if (start === end) return null;
-  const word = line.slice(start, end);
-  return {
-    word,
-    range: Range.create(
-      Position.create(position.line, start),
-      Position.create(position.line, end),
-    ),
-  };
-}
-
-function importPathAt(text: string, position: Position): { raw: string; range: Range } | null {
-  const lines = text.split(/\r?\n/);
-  const line = lines[position.line];
-  if (line === undefined) return null;
-  const importMatch = line.match(/^\s*import\s+"([^"]*)"/);
-  if (!importMatch) return null;
-
-  const raw = importMatch[1] ?? "";
-  const firstQuote = line.indexOf('"');
-  const secondQuote = line.indexOf('"', firstQuote + 1);
-  if (firstQuote < 0 || secondQuote < 0) return null;
-
-  const range = Range.create(
-    Position.create(position.line, firstQuote + 1),
-    Position.create(position.line, secondQuote),
+function occurrenceRange(occurrence: AnalysisOccurrence): Range {
+  return Range.create(
+    rawPosition(occurrence.line, occurrence.character),
+    rawPosition(occurrence.line, occurrence.endCharacter),
   );
-  if (!positionInRange(position, range)) return null;
-  return { raw, range };
 }
 
-function completionPrefixAt(text: string, position: Position): { prefix: string; replaceRange: Range } {
-  const lines = text.split(/\r?\n/);
-  const line = lines[position.line] ?? "";
-  const isWord = (ch: string) => /[A-Za-z0-9_]/.test(ch);
-
-  let start = Math.min(position.character, line.length);
-  while (start > 0 && isWord(line[start - 1] ?? "")) start--;
-  const end = Math.min(position.character, line.length);
-  const prefix = line.slice(start, end);
-
-  return {
-    prefix,
-    replaceRange: Range.create(
-      Position.create(position.line, start),
-      Position.create(position.line, end),
-    ),
-  };
+function contains(range: Range, position: Position): boolean {
+  return (
+    (position.line > range.start.line ||
+      (position.line === range.start.line && position.character >= range.start.character)) &&
+    (position.line < range.end.line ||
+      (position.line === range.end.line && position.character <= range.end.character))
+  );
 }
 
-function completionMemberAccessAt(text: string, position: Position): { receiverName: string; operator: "->" | "." } | null {
-  const lines = text.split(/\r?\n/);
-  const line = lines[position.line] ?? "";
-  const before = line.slice(0, Math.min(position.character, line.length));
-
-  // Match "... ident   ->   <cursor>" (allow whitespace between).
-  const arrowMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*->\s*$/);
-  if (arrowMatch) return { receiverName: arrowMatch[1]!, operator: "->" };
-
-  // Match "... ident   .   <cursor>"
-  const dotMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/);
-  if (dotMatch) return { receiverName: dotMatch[1]!, operator: "." };
-
-  return null;
+function snapshotForFile(
+  file: string,
+  snapshots: Map<string, AnalysisSnapshot>,
+): AnalysisSnapshot | undefined {
+  return [...snapshots.values()]
+    .filter((snapshot) => isInside(file, snapshot.projectRoot))
+    .sort((a, b) => b.projectRoot.length - a.projectRoot.length)[0];
 }
 
-function normalizeTypeName(raw: string): string {
-  let s = raw.trim();
-  // Drop common modifiers/attributes.
-  s = s.replace(/^using\s+/, "");
-  s = s.replace(/^ref\s+/, "");
-  s = s.replace(/^\^+/, "");
-  s = s.replace(/\s+#\w+.*$/, ""); // "#resolve", "#gc_root", etc.
-  s = s.replace(/\s+ref\b/g, "");
-  s = s.trim();
-  return s;
+function declarationMap(snapshot: AnalysisSnapshot): Map<number, AnalysisDeclaration> {
+  return new Map(snapshot.declarations.map((declaration) => [declaration.id, declaration]));
 }
 
-function splitParamsTopLevel(params: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let depthParen = 0;
-  let depthBracket = 0;
-  let depthBrace = 0;
-
-  for (let i = 0; i < params.length; i++) {
-    const ch = params[i] ?? "";
-    if (ch === "(") depthParen++;
-    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
-    else if (ch === "[") depthBracket++;
-    else if (ch === "]") depthBracket = Math.max(0, depthBracket - 1);
-    else if (ch === "{") depthBrace++;
-    else if (ch === "}") depthBrace = Math.max(0, depthBrace - 1);
-
-    if (ch === "," && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-
-  if (cur.trim()) out.push(cur.trim());
-  return out;
+function occurrenceAt(
+  snapshot: AnalysisSnapshot,
+  file: string,
+  position: Position,
+): AnalysisOccurrence | undefined {
+  const key = pathKey(file);
+  return snapshot.occurrences.find(
+    (occurrence) => pathKey(occurrence.file) === key && contains(occurrenceRange(occurrence), position),
+  );
 }
 
-function tryParseProcInfoFromDetail(detail: string): { receiverType?: string; returnType?: string } | null {
-  // detail is built from the full decl line (after name/kind) so it typically includes:
-  // "Foo :: proc(a: T, ...) -> R ..." or "Foo :: proc(using self: ref Rect) -> float { ... }"
-  const m = detail.match(/::\s*(proc|method)\s*\(([^)]*)\)\s*(?:->\s*([^\s#{;]+))?/);
-  if (!m) return null;
-  const rawParams = (m[1] ?? "").trim();
-  const rawReturn = (m[2] ?? "").trim();
-
-  let receiverType: string | undefined;
-  const parts = splitParamsTopLevel(rawParams);
-
-  // Pick the first non-generic parameter ($T...) as receiver candidate.
-  for (const p of parts) {
-    const pTrim = p.trim();
-    if (!pTrim) continue;
-    if (pTrim.startsWith("$")) continue;
-
-    // Examples:
-    // - "entity: Entity #resolve"
-    // - "using self: ref Rect"
-    // - "using it: ref Entity_Iterator"
-    const typeMatch = pTrim.match(/:\s*([^=]+?)(?:\s*=|$)/);
-    if (!typeMatch) continue;
-    receiverType = normalizeTypeName(typeMatch[1] ?? "");
-    if (receiverType) break;
-  }
-
-  const returnType = rawReturn ? normalizeTypeName(rawReturn) : undefined;
-  return { receiverType, returnType };
+function declarationAt(
+  snapshot: AnalysisSnapshot,
+  file: string,
+  position: Position,
+): AnalysisDeclaration | undefined {
+  const key = pathKey(file);
+  return snapshot.declarations.find(
+    (declaration) =>
+      declaration.sourceBacked &&
+      pathKey(declaration.file) === key &&
+      contains(declarationRange(declaration), position),
+  );
 }
 
-function getReturnTypeForProcName(name: string): string | null {
-  const matches = symbolsByName.get(name) ?? [];
-  for (const s of matches) {
-    if (!s.detail) continue;
-    const info = tryParseProcInfoFromDetail(s.detail);
-    if (info?.returnType) return info.returnType;
-  }
-  return null;
+function canonicalDeclaration(declaration: AnalysisDeclaration): string {
+  return `${pathKey(declaration.file)}:${declaration.line}:${declaration.character}:${declaration.name}`;
 }
 
-function inferTypeOfIdentifierNearPosition(docText: string, position: Position, ident: string): string | null {
-  const lines = docText.split(/\r?\n/);
-  const uptoLine = Math.min(position.line, lines.length - 1);
-
-  for (let i = uptoLine; i >= 0; i--) {
-    const line = lines[i] ?? "";
-    const slice = (i === position.line) ? line.slice(0, Math.min(position.character, line.length)) : line;
-
-    // Explicit typed decl: "x: Type"
-    const typed = slice.match(new RegExp(`\\b${ident}\\s*:\\s*([^\\s=;]+)`));
-    if (typed) return normalizeTypeName(typed[1] ?? "");
-
-    // Inferred from call: "x := foo(...)" and foo has a known return type.
-    const call = slice.match(new RegExp(`\\b${ident}\\s*:=\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\(`));
-    if (call) {
-      const callee = call[1] ?? "";
-      const ret = getReturnTypeForProcName(callee);
-      if (ret) return ret;
-    }
-
-    // new(Type)
-    const nw = slice.match(new RegExp(`\\b${ident}\\s*:=\\s*new\\(\\s*([A-Za-z_][A-Za-z0-9_]*)`));
-    if (nw) return normalizeTypeName(nw[1] ?? "");
-  }
-
-  return null;
-}
-
-function completionItemKindFromSymbolKind(kind: SymbolKind): CompletionItemKind {
+function symbolKind(kind: string): SymbolKind {
   switch (kind) {
-    case SymbolKind.Function:
-    case SymbolKind.Method:
-      return CompletionItemKind.Function;
-    case SymbolKind.Class:
-      return CompletionItemKind.Class;
-    case SymbolKind.Struct:
-      return CompletionItemKind.Struct;
-    case SymbolKind.Enum:
-      return CompletionItemKind.Enum;
-    case SymbolKind.Interface:
-      return CompletionItemKind.Interface;
-    case SymbolKind.Variable:
-    case SymbolKind.Field:
-      return CompletionItemKind.Variable;
-    default:
-      return CompletionItemKind.Text;
-  }
-}
-
-function classifyKind(kindToken: string): SymbolKind {
-  switch (kindToken) {
-    case "proc":
+    case "function":
       return SymbolKind.Function;
     case "method":
-      return SymbolKind.Function;
-    case "struct":
-      return SymbolKind.Struct;
+      return SymbolKind.Method;
     case "class":
       return SymbolKind.Class;
+    case "struct":
+      return SymbolKind.Struct;
     case "enum":
       return SymbolKind.Enum;
-    case "union":
-      return SymbolKind.Struct;
+    case "field":
+      return SymbolKind.Field;
+    case "constant":
+      return SymbolKind.Constant;
+    case "parameter":
+      return SymbolKind.Variable;
     default:
       return SymbolKind.Variable;
   }
 }
 
-function parseSymbolsFromText(uri: string, text: string): CslSymbol[] {
-  const out: CslSymbol[] = [];
-  const lines = text.split(/\r?\n/);
-
-  // Matches: Foo :: proc ... / Foo :: struct ... / Foo :: class ...
-  const declRe =
-    /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(proc|method|struct|class|enum|union)\b(.*)$/;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    const m = line.match(declRe);
-    if (!m) continue;
-    const name = m[1]!;
-    const kindToken = m[2]!;
-
-    const nameStartChar = line.indexOf(name);
-    const nameEndChar = nameStartChar + name.length;
-    const range = Range.create(
-      Position.create(i, Math.max(0, nameStartChar)),
-      Position.create(i, Math.max(0, nameEndChar)),
-    );
-
-    const kind = classifyKind(kindToken);
-    const detail = `${name} :: ${kindToken}${(m[3] ?? "").trim() ? " " + (m[3] ?? "").trim() : ""}`;
-    out.push({
-      name,
-      kind,
-      location: Location.create(uri, range),
-      detail,
-    });
+function completionKind(kind: string): CompletionItemKind {
+  switch (kind) {
+    case "function":
+      return CompletionItemKind.Function;
+    case "method":
+      return CompletionItemKind.Method;
+    case "class":
+      return CompletionItemKind.Class;
+    case "struct":
+      return CompletionItemKind.Struct;
+    case "enum":
+      return CompletionItemKind.Enum;
+    case "field":
+      return CompletionItemKind.Field;
+    case "constant":
+      return CompletionItemKind.Constant;
+    case "parameter":
+      return CompletionItemKind.Variable;
+    default:
+      return CompletionItemKind.Variable;
   }
-
-  return out;
 }
 
-async function indexWorkspaceOnce() {
-  if (workspaceFolders.length === 0) return;
-
-  const patterns = workspaceFolders.map((wf) => path.join(wf, "**/*.csl").replaceAll("\\", "/"));
-  const files = await fg(patterns, { dot: false, onlyFiles: true, unique: true });
-
-  connection.console.log(`[server] indexing workspace: ${workspaceFolders.join(", ")}`);
-  connection.console.log(`[server] found ${files.length} *.csl files`);
-
-  for (const filePath of files) {
-    const uri = URI.file(filePath).toString();
-    // If already tracked (e.g. open document), skip disk read.
-    if (documents.get(uri)) continue;
-    const text = await fs.readFile(filePath, "utf8");
-    symbolsByUri.set(uri, parseSymbolsFromText(uri, text));
+function declarationDetail(declaration: AnalysisDeclaration): string {
+  switch (declaration.kind) {
+    case "function":
+    case "method":
+      return `${declaration.name} :: ${declaration.type || "proc"}`;
+    case "class":
+    case "struct":
+    case "enum":
+      return `${declaration.name} :: ${declaration.kind}`;
+    case "constant":
+      return `${declaration.name} :: ${declaration.type || "constant"}`;
+    default:
+      return `${declaration.name}: ${declaration.type || "unknown"}`;
   }
-
-  rebuildNameIndex();
-  connection.console.log(`[server] index ready: ${symbolsByName.size} unique symbol names`);
 }
 
-async function indexCoreLibrariesFromCompiler() {
-  // Find the compiler first (this also caches it)
-  const compilerPath = await getCompilerPath();
-  if (!compilerPath) {
-    connection.console.log("[server] core library: no compiler found, skipping core library indexing");
-    return;
-  }
-
-  // Derive the res/csl folder from the compiler path
-  // Compiler is at: C:\...\AllOut\<hash>-editor\AllOutClient.exe
-  // Core libs are at: C:\...\AllOut\<hash>-editor\res\csl\*.csl
-  const compilerDir = path.dirname(compilerPath);
-  const cslDir = path.join(compilerDir, "res", "csl");
-
+async function hoverDeclarationDetail(declaration: AnalysisDeclaration): Promise<string> {
+  const compilerDetail = declarationDetail(declaration);
   try {
-    const stat = await fs.stat(cslDir);
-    if (!stat.isDirectory()) {
-      connection.console.log(`[server] core library: ${cslDir} is not a directory`);
-      return;
+    const sourceLine = (await fs.readFile(declaration.file, "utf8"))
+      .split(/\r?\n/)[declaration.line - 1]
+      ?.trim()
+      .replace(/;$/, "");
+    if (sourceLine?.includes(declaration.name) && sourceLine !== compilerDetail) {
+      return `${compilerDetail}\n${sourceLine}`;
     }
   } catch {
-    connection.console.log(`[server] core library: ${cslDir} does not exist`);
-    return;
+    // Some compiler-generated declarations intentionally have no readable source file.
+  }
+  return compilerDetail;
+}
+
+function severity(value: string): DiagnosticSeverity {
+  switch (value) {
+    case "warning":
+      return DiagnosticSeverity.Warning;
+    case "information":
+      return DiagnosticSeverity.Information;
+    case "hint":
+      return DiagnosticSeverity.Hint;
+    default:
+      return DiagnosticSeverity.Error;
+  }
+}
+
+function publishDiagnostics(snapshot: AnalysisSnapshot): void {
+  const grouped = new Map<string, Diagnostic[]>();
+  for (const item of snapshot.diagnostics) {
+    if (!item.file) continue;
+    const uri = URI.file(item.file).toString();
+    const start = rawPosition(item.line, item.character);
+    const diagnostics = grouped.get(uri) ?? [];
+    diagnostics.push({
+      severity: severity(item.severity),
+      range: Range.create(start, Position.create(start.line, start.character + 1)),
+      message: item.message,
+      source: "csl-compiler",
+    });
+    grouped.set(uri, diagnostics);
   }
 
-  // Find all .csl files in the res/csl folder
-  const pattern = path.join(cslDir, "**/*.csl").replaceAll("\\", "/");
-  const files = await fg([pattern], { dot: false, onlyFiles: true, unique: true });
+  const rootKey = pathKey(snapshot.projectRoot);
+  const previouslyPublished = publishedDiagnosticUris.get(rootKey) ?? new Set<string>();
+  const nowPublished = new Set(grouped.keys());
+  for (const uri of previouslyPublished) {
+    if (!nowPublished.has(uri)) connection.sendDiagnostics({ uri, diagnostics: [] });
+  }
+  for (const [uri, diagnostics] of grouped) {
+    connection.sendDiagnostics({ uri, diagnostics });
+  }
+  publishedDiagnosticUris.set(rootKey, nowPublished);
+}
 
-  connection.console.log(`[server] core library: found ${files.length} file(s) in ${cslDir}`);
+async function analyzeRoot(root: string): Promise<AnalysisSnapshot | null> {
+  const key = pathKey(root);
+  const existing = pendingAnalysis.get(key);
+  if (existing) return existing;
 
-  for (const filePath of files) {
+  const promise = (async () => {
+    const started = Date.now();
+    connection.sendNotification("csl/analysisStatus", {
+      state: "analyzing",
+      message: `Analyzing ${path.basename(root) || root}`,
+    });
     try {
-      const absPath = path.resolve(filePath);
-      const uri = URI.file(absPath).toString();
-      // Skip if already tracked (e.g., user has it open)
-      if (documents.get(uri)) continue;
-      const text = await fs.readFile(absPath, "utf8");
-      symbolsByUri.set(uri, parseSymbolsFromText(uri, text));
-      connection.console.log(`[server] core library: indexed ${path.basename(absPath)}`);
-    } catch (err: unknown) {
-      connection.console.error(
-        `[server] core library: failed to index ${String(filePath)}: ${String(err)}`,
-      );
+      let snapshot: AnalysisSnapshot | null = null;
+      while (true) {
+        const revision = analysisRevisions.get(key) ?? 0;
+        const openDocuments = documents
+          .all()
+          .map((document) => ({
+            file: URI.parse(document.uri).fsPath,
+            text: document.getText(),
+          }))
+          .filter((document) => isInside(document.file, root));
+        snapshot = await analyzer.analyze(root, openDocuments);
+        lastAnalyzerFailure = "";
+        latestSnapshots.set(key, snapshot);
+        if (snapshot.success || !semanticSnapshots.has(key)) {
+          semanticSnapshots.set(key, snapshot);
+        }
+        publishDiagnostics(snapshot);
+        if ((analysisRevisions.get(key) ?? 0) === revision) break;
+        connection.console.log(`[analyzer] source changed during generation; analyzing latest revision`);
+      }
+      connection.sendNotification("csl/analysisStatus", {
+        state: snapshot?.success ? "ready" : "warning",
+        message: snapshot?.success
+          ? `CSL ready (${Date.now() - started} ms)`
+          : `CSL has ${snapshot?.diagnostics.length ?? 0} compiler diagnostic(s)`,
+      });
+      return snapshot;
+    } catch (error) {
+      const message = String(error);
+      connection.console.error(`[analyzer] ${message}`);
+      if (message !== lastAnalyzerFailure) {
+        lastAnalyzerFailure = message;
+        void connection.window.showErrorMessage(
+          "CSL compiler analysis is unavailable. Install or build an analysis-enabled All Out client " +
+            "or set csl.compiler.path, then reload the window. See the CSL Language Tools output for details.",
+        );
+      }
+      connection.sendNotification("csl/analysisStatus", {
+        state: "error",
+        message: "CSL compiler unavailable",
+        detail: message,
+      });
+      return null;
+    } finally {
+      pendingAnalysis.delete(key);
+    }
+  })();
+  pendingAnalysis.set(key, promise);
+  return promise;
+}
+
+function scheduleAnalysis(root: string, delay = analysisDebounceMs): void {
+  const key = pathKey(root);
+  analysisRevisions.set(key, (analysisRevisions.get(key) ?? 0) + 1);
+  const old = analysisTimers.get(key);
+  if (old) clearTimeout(old);
+  analysisTimers.set(
+    key,
+    setTimeout(() => {
+      analysisTimers.delete(key);
+      void analyzeRoot(root);
+    }, delay),
+  );
+}
+
+async function ensureSnapshot(file: string): Promise<AnalysisSnapshot | undefined> {
+  const existing = snapshotForFile(file, semanticSnapshots);
+  if (existing) return existing;
+  const root = await projectRootForFile(file);
+  await analyzeRoot(root);
+  return snapshotForFile(file, semanticSnapshots);
+}
+
+function wordAt(text: string, position: Position): { word: string; range: Range } | null {
+  const line = text.split(/\r?\n/)[position.line];
+  if (line === undefined) return null;
+  const isWord = (value: string | undefined) => !!value && /[A-Za-z0-9_]/.test(value);
+  let start = Math.min(position.character, line.length);
+  let end = start;
+  if (!isWord(line[start]) && isWord(line[start - 1])) {
+    start--;
+    end--;
+  }
+  while (start > 0 && isWord(line[start - 1])) start--;
+  while (end < line.length && isWord(line[end])) end++;
+  if (start === end) return null;
+  return {
+    word: line.slice(start, end),
+    range: Range.create(Position.create(position.line, start), Position.create(position.line, end)),
+  };
+}
+
+function importPathAt(
+  text: string,
+  position: Position,
+): { raw: string; range: Range } | null {
+  const line = text.split(/\r?\n/)[position.line];
+  if (line === undefined) return null;
+  const match = line.match(/^\s*import\s+"([^"]*)"/);
+  if (!match) return null;
+  const firstQuote = line.indexOf('"');
+  const secondQuote = line.indexOf('"', firstQuote + 1);
+  const range = Range.create(
+    Position.create(position.line, firstQuote + 1),
+    Position.create(position.line, secondQuote),
+  );
+  return contains(range, position) ? { raw: match[1] ?? "", range } : null;
+}
+
+async function importDefinitions(documentFile: string, raw: string): Promise<Location[]> {
+  let folder: string;
+  if (raw.startsWith("core:")) {
+    const compiler = await findNewestCompiler();
+    if (!compiler) return [];
+    folder = path.join(compilerResourcesDirectory(compiler), "csl", "core", raw.slice(5));
+  } else {
+    folder = path.resolve(path.dirname(documentFile), raw);
+  }
+
+  try {
+    const stat = await fs.stat(folder);
+    if (stat.isFile()) {
+      return [Location.create(URI.file(folder).toString(), Range.create(0, 0, 0, 0))];
+    }
+    if (!stat.isDirectory()) return [];
+    const files = (await fs.readdir(folder))
+      .filter((name) => name.toLowerCase().endsWith(".csl"))
+      .sort();
+    return files.map((name) =>
+      Location.create(URI.file(path.join(folder, name)).toString(), Range.create(0, 0, 0, 0)),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function completionContext(
+  text: string,
+  position: Position,
+): { prefix: string; range: Range; receiver?: { name: string; position: Position } } {
+  const line = text.split(/\r?\n/)[position.line] ?? "";
+  const before = line.slice(0, position.character);
+  const match = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z0-9_]*)$/);
+  if (match) {
+    const prefix = match[2] ?? "";
+    const receiverName = match[1]!;
+    const receiverCharacter = before.lastIndexOf(receiverName, before.length - prefix.length - 1);
+    return {
+      prefix,
+      range: Range.create(
+        Position.create(position.line, position.character - prefix.length),
+        position,
+      ),
+      receiver: {
+        name: receiverName,
+        position: Position.create(position.line, receiverCharacter),
+      },
+    };
+  }
+
+  const word = wordAt(text, position);
+  return {
+    prefix: word?.word ?? "",
+    range:
+      word?.range ??
+      Range.create(position, position),
+  };
+}
+
+function normalizedType(value: string): string {
+  return value
+    .replace(/^(class|ref)\s+/, "")
+    .replace(/^[*^]+/, "")
+    .trim();
+}
+
+function declarationVisibleAt(
+  declaration: AnalysisDeclaration,
+  file: string,
+  position: Position,
+): boolean {
+  if (declaration.topLevel) return true;
+  if (pathKey(declaration.file) !== pathKey(file) || declaration.scopeStartLine <= 0) {
+    return false;
+  }
+  const scope = Range.create(
+    rawPosition(declaration.scopeStartLine, declaration.scopeStartCharacter),
+    rawPosition(declaration.scopeEndLine, declaration.scopeEndCharacter),
+  );
+  if (!contains(scope, position)) return false;
+  if (declaration.kind === "parameter") return true;
+  const declaredAt = rawPosition(declaration.line, declaration.character);
+  return (
+    declaredAt.line < position.line ||
+    (declaredAt.line === position.line && declaredAt.character <= position.character)
+  );
+}
+
+function visibleDeclarationNamedAt(
+  snapshot: AnalysisSnapshot,
+  name: string,
+  file: string,
+  position: Position,
+): AnalysisDeclaration | undefined {
+  return snapshot.declarations
+    .filter(
+      (declaration) => {
+        if (declaration.name !== name) return false;
+        if (declarationVisibleAt(declaration, file, position)) return true;
+        if (
+          declaration.topLevel ||
+          pathKey(declaration.file) !== pathKey(file) ||
+          declaration.scopeStartLine <= 0
+        ) {
+          return false;
+        }
+
+        // An inserted line has no coordinates in the last successful compiler snapshot.
+        // Treat scope boundary columns as line-wide for receiver recovery so a new line at
+        // the start or end of a block can still see declarations from that lexical scope.
+        const scopeStart = rawPosition(
+          declaration.scopeStartLine,
+          declaration.scopeStartCharacter,
+        );
+        const scopeEnd = rawPosition(declaration.scopeEndLine, declaration.scopeEndCharacter);
+        const declaredAt = rawPosition(declaration.line, declaration.character);
+        const withinScopeLines =
+          position.line >= scopeStart.line && position.line <= scopeEnd.line;
+        const afterDeclaration =
+          position.line > declaredAt.line ||
+          (position.line === declaredAt.line && position.character >= declaredAt.character);
+        return withinScopeLines && afterDeclaration;
+      },
+    )
+    .sort((left, right) => {
+      if (left.topLevel !== right.topLevel) return left.topLevel ? 1 : -1;
+      if (left.scopeStartLine !== right.scopeStartLine) {
+        return right.scopeStartLine - left.scopeStartLine;
+      }
+      if (left.scopeStartCharacter !== right.scopeStartCharacter) {
+        return right.scopeStartCharacter - left.scopeStartCharacter;
+      }
+      if (left.line !== right.line) return right.line - left.line;
+      return right.character - left.character;
+    })[0];
+}
+
+function procedureReceiverType(type: string): string {
+  const match = type.match(/^proc\(\s*(?:(?:class|ref)\s+)?([A-Za-z_][A-Za-z0-9_]*)/);
+  return normalizedType(match?.[1] ?? "");
+}
+
+function splitProcedureArguments(type: string): string[] {
+  const open = type.indexOf("(");
+  if (open < 0) return [];
+  let depth = 0;
+  let current = "";
+  const result: string[] = [];
+  for (let index = open + 1; index < type.length; index++) {
+    const character = type[index]!;
+    if (character === "(" || character === "[" || character === "{") depth++;
+    if (character === ")" && depth === 0) {
+      if (current.trim()) result.push(current.trim());
+      break;
+    }
+    if (character === ")" || character === "]" || character === "}") depth--;
+    if (character === "," && depth === 0) {
+      result.push(current.trim());
+      current = "";
+    } else {
+      current += character;
     }
   }
-
-  rebuildNameIndex();
-  connection.console.log(`[server] core library ready: ${symbolsByName.size} unique symbol names`);
+  return result;
 }
 
-function upsertSymbolsForDocument(doc: TextDocument) {
-  const uri = doc.uri;
-  symbolsByUri.set(uri, parseSymbolsFromText(uri, doc.getText()));
-  rebuildNameIndex();
-  connection.console.log(`[server] updated symbols for open doc: ${uri} (unique names: ${symbolsByName.size})`);
+function lexicalTokens(text: string): {
+  line: number;
+  character: number;
+  length: number;
+  type: SemanticTokenType;
+}[] {
+  const result: {
+    line: number;
+    character: number;
+    length: number;
+    type: SemanticTokenType;
+  }[] = [];
+  const lines = text.split(/\r?\n/);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex]!;
+    let index = 0;
+    while (index < line.length) {
+      if (line[index] === "/" && line[index + 1] === "/") {
+        result.push({
+          line: lineIndex,
+          character: index,
+          length: line.length - index,
+          type: "comment",
+        });
+        break;
+      }
+      if (line[index] === '"' || line[index] === "`") {
+        const quote = line[index]!;
+        const start = index++;
+        while (index < line.length) {
+          if (line[index] === "\\") index += 2;
+          else if (line[index++] === quote) break;
+        }
+        result.push({
+          line: lineIndex,
+          character: start,
+          length: index - start,
+          type: "string",
+        });
+        continue;
+      }
+      if (/[0-9]/.test(line[index]!)) {
+        const start = index++;
+        while (index < line.length && /[A-Za-z0-9_.]/.test(line[index]!)) index++;
+        result.push({
+          line: lineIndex,
+          character: start,
+          length: index - start,
+          type: "number",
+        });
+        continue;
+      }
+      if (/[A-Za-z_#]/.test(line[index]!)) {
+        const start = index++;
+        while (index < line.length && /[A-Za-z0-9_]/.test(line[index]!)) index++;
+        const word = line.slice(start, index).replace(/^#/, "");
+        if (keywords.has(word) || line[start] === "#") {
+          result.push({
+            line: lineIndex,
+            character: start,
+            length: index - start,
+            type: "keyword",
+          });
+        } else if (builtinTypes.has(word)) {
+          result.push({
+            line: lineIndex,
+            character: start,
+            length: index - start,
+            type: "type",
+          });
+        }
+        continue;
+      }
+      index++;
+    }
+  }
+  return result;
 }
 
-documents.onDidOpen((e) => {
-  upsertSymbolsForDocument(e.document);
-  validateTextDocument(e.document);
+function semanticKind(declaration: AnalysisDeclaration | undefined): SemanticTokenType {
+  switch (declaration?.kind) {
+    case "function":
+    case "method":
+      return "function";
+    case "class":
+    case "struct":
+    case "enum":
+      return "type";
+    case "field":
+      return "property";
+    default:
+      return "variable";
+  }
+}
+
+documents.onDidOpen(async ({ document }) => {
+  scheduleAnalysis(await projectRootForFile(URI.parse(document.uri).fsPath), 0);
 });
-documents.onDidChangeContent((e) => {
-  upsertSymbolsForDocument(e.document);
-  validateTextDocument(e.document);
+documents.onDidChangeContent(async ({ document }) => {
+  scheduleAnalysis(await projectRootForFile(URI.parse(document.uri).fsPath));
 });
-documents.onDidClose((e) => {
-  // Keep symbols from disk version if file exists; for MVP just delete.
-  symbolsByUri.delete(e.document.uri);
-  rebuildNameIndex();
-  connection.sendDiagnostics({ uri: e.document.uri, diagnostics: [] });
+documents.onDidClose(async ({ document }) => {
+  scheduleAnalysis(await projectRootForFile(URI.parse(document.uri).fsPath), 0);
 });
 
-connection.onInitialize(async (params: InitializeParams): Promise<InitializeResult> => {
-  workspaceFolders =
-    (params.workspaceFolders ?? [])
-      .map((wf) => URI.parse(wf.uri).fsPath)
-      .filter(Boolean) ?? [];
+connection.onInitialize((params: InitializeParams): InitializeResult => {
+  workspaceFolders = (params.workspaceFolders ?? [])
+    .map((folder) => URI.parse(folder.uri).fsPath)
+    .filter(Boolean);
+  const options = params.initializationOptions as
+    | { compilerPath?: string; analysisDebounceMs?: number }
+    | undefined;
+  configuredCompilerPath = options?.compilerPath;
+  supportsDynamicConfiguration =
+    params.capabilities.workspace?.didChangeConfiguration?.dynamicRegistration === true;
+  analysisDebounceMs = Math.max(100, Math.min(2000, options?.analysisDebounceMs ?? 300));
+  analyzer = new CompilerAnalyzer(findNewestCompiler, {
+    log: (message) => connection.console.log(message),
+    error: (message) => connection.console.error(message),
+  });
 
-  connection.console.log(`[server] initialize: workspaceFolders=${workspaceFolders.length}`);
-  await indexWorkspaceOnce();
-  await indexCoreLibrariesFromCompiler();
-
-  const result: InitializeResult = {
+  return {
     capabilities: {
       textDocumentSync: TextDocumentSyncKind.Incremental,
       definitionProvider: true,
       hoverProvider: true,
+      referencesProvider: true,
+      renameProvider: { prepareProvider: true },
+      documentSymbolProvider: true,
       workspaceSymbolProvider: true,
-      completionProvider: {
-        triggerCharacters: [".", ":", '"'],
-      },
+      completionProvider: { triggerCharacters: [".", ":", '"'] },
+      signatureHelpProvider: { triggerCharacters: ["(", ","] },
       semanticTokensProvider: {
         legend: semanticLegend,
         full: true,
@@ -1071,166 +814,425 @@ connection.onInitialize(async (params: InitializeParams): Promise<InitializeResu
       },
     },
   };
-  return result;
 });
 
-connection.onInitialized(() => {
-  connection.client.register(DidChangeConfigurationNotification.type, undefined);
-  connection.console.log("[server] initialized");
+connection.onInitialized(async () => {
+  if (supportsDynamicConfiguration) {
+    try {
+      await connection.client.register(DidChangeConfigurationNotification.type, undefined);
+    } catch (error) {
+      connection.console.warn(`[server] configuration registration was rejected: ${String(error)}`);
+    }
+  }
+  connection.console.log(`[server] initialized with ${workspaceFolders.length} workspace(s)`);
+  for (const root of await projectRootsForWorkspaces()) scheduleAnalysis(root, 0);
 });
 
-connection.languages.semanticTokens.on((params): SemanticTokens => {
-  const doc = documents.get(params.textDocument.uri);
-  if (!doc) return { data: [] };
-  return buildSemanticTokens(doc.getText());
+connection.onDidChangeConfiguration(async (params) => {
+  const settings = params.settings as
+    | {
+        csl?: {
+          compiler?: { path?: string };
+          analysis?: { debounceMs?: number };
+        };
+        "csl.compiler"?: { path?: string };
+        "csl.analysis"?: { debounceMs?: number };
+      }
+    | undefined;
+  const nextPath = settings?.csl?.compiler?.path ?? settings?.["csl.compiler"]?.path;
+  const nextDebounce =
+    settings?.csl?.analysis?.debounceMs ?? settings?.["csl.analysis"]?.debounceMs;
+  const pathChanged = nextPath !== undefined && nextPath !== configuredCompilerPath;
+  const debounceChanged = nextDebounce !== undefined && nextDebounce !== analysisDebounceMs;
+  if (!pathChanged && !debounceChanged) return;
+  if (pathChanged) {
+    configuredCompilerPath = nextPath;
+    cachedCompilerPath = null;
+    lastCompilerCheck = 0;
+    lastAnalyzerFailure = "";
+  }
+  if (nextDebounce !== undefined) {
+    analysisDebounceMs = Math.max(100, Math.min(2000, nextDebounce));
+  }
+  for (const root of await projectRootsForWorkspaces()) scheduleAnalysis(root, 0);
 });
 
-connection.onCompletion((params: CompletionParams): CompletionItem[] => {
-  const doc = documents.get(params.textDocument.uri);
-  if (!doc) return [];
+connection.onDidChangeWatchedFiles(async () => {
+  for (const root of await projectRootsForWorkspaces()) scheduleAnalysis(root, 0);
+});
 
-  const text = doc.getText();
-  const { prefix, replaceRange } = completionPrefixAt(text, params.position);
-  const prefixLower = prefix.toLowerCase();
-  const memberAccess = completionMemberAccessAt(text, params.position);
+connection.onDefinition(
+  async (params: TextDocumentPositionParams): Promise<Definition> => {
+    const file = URI.parse(params.textDocument.uri).fsPath;
+    const document = documents.get(params.textDocument.uri);
+    const importHit = document && importPathAt(document.getText(), params.position);
+    if (importHit) return importDefinitions(file, importHit.raw);
 
+    const snapshot = await ensureSnapshot(file);
+    if (!snapshot) return [];
+    const occurrence = occurrenceAt(snapshot, file, params.position);
+    const declarations = declarationMap(snapshot);
+    const target =
+      (occurrence && declarations.get(occurrence.target)) ??
+      declarationAt(snapshot, file, params.position);
+    if (!target?.file) return [];
+    return Location.create(URI.file(target.file).toString(), declarationRange(target));
+  },
+);
+
+connection.onHover(async (params: TextDocumentPositionParams): Promise<Hover | null> => {
+  const file = URI.parse(params.textDocument.uri).fsPath;
+  const document = documents.get(params.textDocument.uri);
+  const importHit = document && importPathAt(document.getText(), params.position);
+  if (importHit) {
+    return {
+      range: importHit.range,
+      contents: { kind: "markdown", value: `**import folder** \`${importHit.raw}\`` },
+    };
+  }
+
+  const snapshot = await ensureSnapshot(file);
+  if (!snapshot) return null;
+  const occurrence = occurrenceAt(snapshot, file, params.position);
+  const target =
+    (occurrence && declarationMap(snapshot).get(occurrence.target)) ??
+    declarationAt(snapshot, file, params.position);
+  if (!occurrence && !target) return null;
+
+  const range = occurrence ? occurrenceRange(occurrence) : declarationRange(target!);
+  const detail = target
+    ? await hoverDeclarationDetail(target)
+    : `${occurrence!.name}: ${occurrence!.type || "unknown"}`;
+  const container = target?.container ? `\n\nDeclared in \`${target.container}\`.` : "";
+  return {
+    range,
+    contents: { kind: "markdown", value: `\`\`\`csl\n${detail}\n\`\`\`${container}` },
+  };
+});
+
+connection.onReferences(async (params: ReferenceParams): Promise<Location[]> => {
+  const file = URI.parse(params.textDocument.uri).fsPath;
+  const snapshot = await ensureSnapshot(file);
+  if (!snapshot) return [];
+  const declarations = declarationMap(snapshot);
+  const selectedOccurrence = occurrenceAt(snapshot, file, params.position);
+  const selected =
+    (selectedOccurrence && declarations.get(selectedOccurrence.target)) ??
+    declarationAt(snapshot, file, params.position);
+  if (!selected) return [];
+  const canonical = canonicalDeclaration(selected);
+  const locations: Location[] = [];
+  for (const occurrence of snapshot.occurrences) {
+    const target = declarations.get(occurrence.target);
+    if (target && canonicalDeclaration(target) === canonical) {
+      locations.push(Location.create(URI.file(occurrence.file).toString(), occurrenceRange(occurrence)));
+    }
+  }
+  if (params.context.includeDeclaration) {
+    locations.push(Location.create(URI.file(selected.file).toString(), declarationRange(selected)));
+  }
+  return locations;
+});
+
+connection.onPrepareRename(
+  async (params: PrepareRenameParams): Promise<Range | { range: Range; placeholder: string } | null> => {
+    const file = URI.parse(params.textDocument.uri).fsPath;
+    const snapshot = await ensureSnapshot(file);
+    if (!snapshot) return null;
+    const occurrence = occurrenceAt(snapshot, file, params.position);
+    const declaration = declarationAt(snapshot, file, params.position);
+    const target = occurrence ? declarationMap(snapshot).get(occurrence.target) : declaration;
+    if (!target || !isInside(target.file, snapshot.projectRoot)) return null;
+    if (occurrence) return { range: occurrenceRange(occurrence), placeholder: occurrence.name };
+    if (declaration) return { range: declarationRange(declaration), placeholder: declaration.name };
+    return null;
+  },
+);
+
+connection.onRenameRequest(async (params: RenameParams): Promise<WorkspaceEdit | null> => {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(params.newName)) return null;
+  const file = URI.parse(params.textDocument.uri).fsPath;
+  const snapshot = await ensureSnapshot(file);
+  if (!snapshot) return null;
+  const declarations = declarationMap(snapshot);
+  const selectedOccurrence = occurrenceAt(snapshot, file, params.position);
+  const selected =
+    (selectedOccurrence && declarations.get(selectedOccurrence.target)) ??
+    declarationAt(snapshot, file, params.position);
+  if (!selected) return null;
+  if (!isInside(selected.file, snapshot.projectRoot)) return null;
+  const canonical = canonicalDeclaration(selected);
+  const changes: NonNullable<WorkspaceEdit["changes"]> = {};
+  const add = (targetFile: string, range: Range) => {
+    if (!isInside(targetFile, snapshot.projectRoot)) return;
+    const uri = URI.file(targetFile).toString();
+    (changes[uri] ??= []).push({ range, newText: params.newName });
+  };
+  add(selected.file, declarationRange(selected));
+  for (const occurrence of snapshot.occurrences) {
+    const target = declarations.get(occurrence.target);
+    if (target && canonicalDeclaration(target) === canonical) {
+      const range = occurrenceRange(occurrence);
+      if (pathKey(occurrence.file) === pathKey(selected.file) &&
+          range.start.line === declarationRange(selected).start.line &&
+          range.start.character === declarationRange(selected).start.character) {
+        continue;
+      }
+      add(occurrence.file, range);
+    }
+  }
+  return { changes };
+});
+
+connection.onCompletion(async (params: CompletionParams): Promise<CompletionItem[]> => {
+  const document = documents.get(params.textDocument.uri);
+  if (!document) return [];
+  const file = URI.parse(document.uri).fsPath;
+  const snapshot = await ensureSnapshot(file);
+  const context = completionContext(document.getText(), params.position);
+  const prefix = context.prefix.toLowerCase();
   const items: CompletionItem[] = [];
-  const pushIfMatches = (
-    label: string,
-    kind: CompletionItemKind,
-    detail?: string,
-    sortGroup?: string,
-  ) => {
-    if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) return;
+  const seen = new Set<string>();
+  const add = (label: string, kind: CompletionItemKind, detail: string, rank: string) => {
+    if (prefix && !label.toLowerCase().startsWith(prefix)) return;
+    const key = `${label}:${kind}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     items.push({
       label,
       kind,
       detail,
-      textEdit: {
-        range: replaceRange,
-        newText: label,
-      },
-      sortText: `${sortGroup ?? "z"}_${label.toLowerCase()}`,
+      sortText: `${rank}_${label.toLowerCase()}`,
+      textEdit: { range: context.range, newText: label },
     });
   };
 
-  // Keywords + builtins.
-  for (const kw of keywordSet) pushIfMatches(kw, CompletionItemKind.Keyword, "keyword", "a");
-  for (const kw of typeKeywordSet) pushIfMatches(kw, CompletionItemKind.Keyword, "type keyword", "a");
-  for (const t of builtinTypeSet) pushIfMatches(t, CompletionItemKind.TypeParameter, "builtin type", "a");
+  if (!context.receiver) {
+    for (const keyword of keywords) add(keyword, CompletionItemKind.Keyword, "keyword", "a");
+    for (const type of builtinTypes) add(type, CompletionItemKind.TypeParameter, "builtin type", "a");
+  }
+  if (!snapshot) return items;
 
-  // If we're completing after member access, try to be type-aware:
-  // For "x->", suggest only procs whose first non-generic parameter type matches x's inferred type.
-  if (memberAccess?.operator === "->") {
-    const receiverType = inferTypeOfIdentifierNearPosition(text, params.position, memberAccess.receiverName);
-    if (receiverType) {
-      for (const [name, matches] of symbolsByName.entries()) {
-        const best = matches[0];
-        if (!best?.detail) continue;
-        if (best.kind !== SymbolKind.Function) continue;
-        const info = tryParseProcInfoFromDetail(best.detail);
-        if (!info?.receiverType) continue;
-        if (info.receiverType !== receiverType) continue;
-        pushIfMatches(name, CompletionItemKind.Method, best.detail, "b");
+  let declarations = snapshot.declarations;
+  if (context.receiver) {
+    const receiverOccurrence = occurrenceAt(snapshot, file, context.receiver.position);
+    const receiverDeclaration = receiverOccurrence
+      ? declarationMap(snapshot).get(receiverOccurrence.target)
+      : visibleDeclarationNamedAt(
+          snapshot,
+          context.receiver.name,
+          file,
+          context.receiver.position,
+        );
+    const receiverType = normalizedType(
+      receiverOccurrence?.type ?? receiverDeclaration?.type ?? "",
+    );
+    if (!receiverType) return items;
+    declarations = declarations.filter(
+      (declaration) =>
+        normalizedType(declaration.container) === receiverType ||
+        procedureReceiverType(declaration.type) === receiverType,
+    );
+  } else {
+    declarations = declarations.filter(
+      (declaration) => declarationVisibleAt(declaration, file, params.position),
+    );
+  }
+
+  for (const declaration of declarations) {
+    add(
+      declaration.name,
+      completionKind(declaration.kind),
+      declarationDetail(declaration),
+      "b",
+    );
+  }
+  return items.slice(0, 300);
+});
+
+connection.onSignatureHelp(
+  async (params: SignatureHelpParams): Promise<SignatureHelp | null> => {
+    const document = documents.get(params.textDocument.uri);
+    if (!document) return null;
+    const line = document.getText().split(/\r?\n/)[params.position.line] ?? "";
+    const before = line.slice(0, params.position.character);
+    const match = before.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*$/);
+    if (!match) return null;
+    const name = match[1]!;
+    const file = URI.parse(document.uri).fsPath;
+    const snapshot = await ensureSnapshot(file);
+    if (!snapshot) return null;
+    const matches = snapshot.declarations.filter(
+      (declaration) => declaration.name === name && declaration.kind === "function",
+    );
+    if (matches.length === 0) return null;
+    const activeParameter = Math.max(0, (before.match(/,/g) ?? []).length);
+    return {
+      activeSignature: 0,
+      activeParameter,
+      signatures: matches.map((declaration) => ({
+        label: declarationDetail(declaration),
+        parameters: splitProcedureArguments(declaration.type).map((label) => ({ label })),
+      })),
+    };
+  },
+);
+
+connection.onDocumentSymbol(async (params: DocumentSymbolParams): Promise<SymbolInformation[]> => {
+  const file = URI.parse(params.textDocument.uri).fsPath;
+  const snapshot = await ensureSnapshot(file);
+  if (!snapshot) return [];
+  const seen = new Set<string>();
+  return snapshot.declarations
+    .filter(
+      (declaration) =>
+        declaration.sourceBacked && pathKey(declaration.file) === pathKey(file),
+    )
+    .filter((declaration) => {
+      const key = canonicalDeclaration(declaration);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((declaration) => ({
+      name: declaration.name,
+      kind: symbolKind(declaration.kind),
+      location: Location.create(URI.file(declaration.file).toString(), declarationRange(declaration)),
+      containerName: declaration.container || undefined,
+    }));
+});
+
+connection.onWorkspaceSymbol(
+  async (params: WorkspaceSymbolParams): Promise<SymbolInformation[]> => {
+    // Agent clients commonly issue workspace-symbol immediately after
+    // initialization. The scheduled warm-up runs on a timer, so without this
+    // guard the first request can race it and incorrectly return no symbols.
+    const roots = await projectRootsForWorkspaces();
+    await Promise.all(
+      roots.map(async (root) => {
+        if (!semanticSnapshots.has(pathKey(root))) await analyzeRoot(root);
+      }),
+    );
+    const query = params.query.toLowerCase();
+    const result: SymbolInformation[] = [];
+    const seen = new Set<string>();
+    for (const snapshot of semanticSnapshots.values()) {
+      for (const declaration of snapshot.declarations) {
+        const qualifiedQuery = query.includes(".");
+        // The compiler emits non-source-backed member projections for inherited
+        // fields and methods. Use those only for qualified searches such as
+        // Player.entity; their coordinates still point at the real base
+        // declaration. Including them in broad searches would flood results
+        // with one projection per derived type.
+        if (!declaration.sourceBacked && !qualifiedQuery) continue;
+        // An empty query is commonly used to enumerate a workspace, so keep it
+        // compact. A targeted query should also discover fields and methods;
+        // those are the symbols an agent needs most often when following state
+        // through a component class.
+        if (!query && !declaration.topLevel) continue;
+        const name = declaration.name.toLowerCase();
+        const containerName = normalizedType(declaration.container);
+        if (query) {
+          if (qualifiedQuery) {
+            const separator = query.lastIndexOf(".");
+            const requestedContainer = query.slice(0, separator);
+            const requestedMember = query.slice(separator + 1);
+            if (
+              containerName.toLowerCase() !== requestedContainer ||
+              !name.includes(requestedMember)
+            ) {
+              continue;
+            }
+          } else if (!name.includes(query)) {
+            continue;
+          }
+        }
+        const key = canonicalDeclaration(declaration);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push({
+          name: declaration.name,
+          kind: symbolKind(declaration.kind),
+          location: Location.create(
+            URI.file(declaration.file).toString(),
+            declarationRange(declaration),
+          ),
+          containerName: containerName || undefined,
+        });
       }
     }
-  } else {
-    // Workspace symbols (top-level decls from our index).
-    for (const [name, matches] of symbolsByName.entries()) {
-      const best = matches[0];
-      if (!best) continue;
-      pushIfMatches(name, completionItemKindFromSymbolKind(best.kind), best.detail, "b");
-    }
-  }
-
-  items.sort((a, b) => (a.sortText ?? "").localeCompare(b.sortText ?? ""));
-  return items.slice(0, 200);
-});
-
-connection.onDefinition((params: TextDocumentPositionParams): Definition => {
-  const doc = documents.get(params.textDocument.uri);
-  if (!doc) {
-    connection.console.log(`[server] definition: no open doc for uri=${params.textDocument.uri}`);
-    return [];
-  }
-
-  const text = doc.getText();
-  const importHit = importPathAt(text, params.position);
-  if (importHit) {
-    const docPath = URI.parse(doc.uri).fsPath;
-    const baseDir = path.dirname(docPath);
-
-    // Resolve relative imports. If no extension, try ".csl".
-    const raw = importHit.raw;
-    const candidate =
-      path.extname(raw).length === 0 ? `${raw}.csl` : raw;
-    const resolved = path.resolve(baseDir, candidate);
-    const targetUri = URI.file(resolved).toString();
-
-    // Go to start of file.
-    connection.console.log(`[server] definition(import): ${importHit.raw} -> ${targetUri}`);
-    return Location.create(targetUri, Range.create(Position.create(0, 0), Position.create(0, 0)));
-  }
-
-  const hit = wordAt(text, params.position);
-  if (!hit) {
-    connection.console.log("[server] definition: no word at position");
-    return [];
-  }
-
-  const matches = symbolsByName.get(hit.word) ?? [];
-  connection.console.log(`[server] definition(symbol): ${hit.word} -> ${matches.length} match(es)`);
-  return matches.map((m) => m.location);
-});
-
-connection.onHover((params: TextDocumentPositionParams): Hover | null => {
-  const doc = documents.get(params.textDocument.uri);
-  if (!doc) return null;
-  const text = doc.getText();
-
-  const importHit = importPathAt(text, params.position);
-  if (importHit) {
-    return {
-      range: importHit.range,
-      contents: {
-        kind: "markdown",
-        value: `**import** \`${importHit.raw}\``,
-      },
+    const memberQuery = query.includes(".") ? query.slice(query.lastIndexOf(".") + 1) : query;
+    const rank = (symbol: SymbolInformation): number => {
+      const name = symbol.name.toLowerCase();
+      if (name === memberQuery) return 0;
+      if (name.startsWith(memberQuery)) return 1;
+      return 2;
     };
+    return result.sort(
+      (left, right) =>
+        rank(left) - rank(right) ||
+        left.name.localeCompare(right.name) ||
+        (left.containerName ?? "").localeCompare(right.containerName ?? ""),
+    );
+  },
+);
+
+connection.languages.semanticTokens.on(async (params): Promise<SemanticTokens> => {
+  const document = documents.get(params.textDocument.uri);
+  if (!document) return { data: [] };
+  const file = URI.parse(document.uri).fsPath;
+  const snapshot = await ensureSnapshot(file);
+  const tokens = new Map<
+    string,
+    { line: number; character: number; length: number; type: SemanticTokenType }
+  >();
+  for (const token of lexicalTokens(document.getText())) {
+    tokens.set(`${token.line}:${token.character}:${token.length}`, token);
   }
 
-  const hit = wordAt(text, params.position);
-  if (!hit) return null;
-  const matches = symbolsByName.get(hit.word) ?? [];
-  const best = matches[0];
-  if (!best) return null;
-
-  return {
-    range: hit.range,
-    contents: {
-      kind: "markdown",
-      value: best.detail ? `\`${best.detail}\`` : `\`${best.name}\``,
-    },
-  };
-});
-
-connection.onWorkspaceSymbol((params: WorkspaceSymbolParams): SymbolInformation[] => {
-  const query = (params.query ?? "").toLowerCase();
-  const out: SymbolInformation[] = [];
-
-  for (const syms of symbolsByUri.values()) {
-    for (const s of syms) {
-      if (query && !s.name.toLowerCase().includes(query)) continue;
-      out.push({
-        name: s.name,
-        kind: s.kind,
-        location: s.location,
-      });
+  if (snapshot) {
+    const declarations = declarationMap(snapshot);
+    for (const occurrence of snapshot.occurrences) {
+      if (pathKey(occurrence.file) !== pathKey(file)) continue;
+      const range = occurrenceRange(occurrence);
+      const token = {
+        line: range.start.line,
+        character: range.start.character,
+        length: range.end.character - range.start.character,
+        type: semanticKind(declarations.get(occurrence.target)),
+      };
+      tokens.set(`${token.line}:${token.character}:${token.length}`, token);
+    }
+    for (const declaration of snapshot.declarations) {
+      if (!declaration.sourceBacked || pathKey(declaration.file) !== pathKey(file)) continue;
+      const range = declarationRange(declaration);
+      const token = {
+        line: range.start.line,
+        character: range.start.character,
+        length: range.end.character - range.start.character,
+        type: semanticKind(declaration),
+      };
+      tokens.set(`${token.line}:${token.character}:${token.length}`, token);
     }
   }
 
-  return out;
+  const builder = new SemanticTokensBuilder();
+  const typeIndexes = new Map(semanticLegend.tokenTypes.map((type, index) => [type, index]));
+  for (const token of [...tokens.values()].sort(
+    (a, b) => a.line - b.line || a.character - b.character || a.length - b.length,
+  )) {
+    if (token.length > 0) {
+      builder.push(token.line, token.character, token.length, typeIndexes.get(token.type)!, 0);
+    }
+  }
+  return builder.build();
 });
 
+connection.onShutdown(async () => {
+  for (const timer of analysisTimers.values()) clearTimeout(timer);
+  await analyzer?.dispose();
+});
+
+connection.console.log("[server] starting compiler-backed CSL language server");
 documents.listen(connection);
 connection.listen();

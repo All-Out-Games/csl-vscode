@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin.json",
+  "name": "csl-lsp",
+  "version": "1.0.2",
+  "description": "Compiler-backed CSL diagnostics and code intelligence for Claude Code.",
+  "author": {
+    "name": "All Out Games Inc.",
+    "email": "help@allout.game",
+    "url": "https://allout.game"
+  },
+  "homepage": "https://github.com/All-Out-Games/csl-vscode",
+  "repository": "https://github.com/All-Out-Games/csl-vscode",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": [
+    "csl",
+    "lsp",
+    "compiler",
+    "all-out"
+  ]
+}

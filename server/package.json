@@ -1,22 +1,22 @@
 {
   "name": "csl-language-server",
   "private": true,
-  "version": "0.0.1",
-  "main": "./out/server.js",
+  "version": "1.0.0",
+  "main": "../dist/server.js",
   "type": "commonjs",
   "scripts": {
     "compile": "tsc -p .",
     "watch": "tsc -p . -w"
   },
   "dependencies": {
-    "fast-glob": "^3.3.2",
-    "vscode-languageserver": "^9.0.1",
-    "vscode-languageserver-textdocument": "^1.0.11",
+    "fast-glob": "^3.3.3",
+    "vscode-languageserver": "^10.1.0",
+    "vscode-languageserver-textdocument": "^1.0.13",
     "vscode-uri": "^3.0.8"
   },
   "devDependencies": {
-    "@types/node": "^20.11.30",
-    "typescript": "^5.6.3"
+    "@types/node": "^20.19.43",
+    "typescript": "^5.9.3"
   }
 }
 

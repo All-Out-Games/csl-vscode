@@ -10,9 +10,10 @@ language-server bundle as the CSL Language Tools extension for Visual Studio Cod
 - An analysis-enabled All Out client
 
 On Windows, the language server selects the newest installed client under `%APPDATA%\AllOut`. On
-macOS, it finds `/Applications/AllOutEditor.app` or `~/Applications/AllOutEditor.app` and uses the
-bundled client. To use a development build instead, set `CSL_COMPILER_PATH` before starting Claude
-Code:
+macOS, it selects the newest launcher-managed build under
+`~/Library/Application Support/AllOut` or a compatible app in `/Applications` or
+`~/Applications`, including editor bundles with a nested client. To use a development build
+instead, set `CSL_COMPILER_PATH` before starting Claude Code:
 
 ```powershell
 $env:CSL_COMPILER_PATH = "C:\allout-working-dir\build_client\Debug\AllOutClient.exe"

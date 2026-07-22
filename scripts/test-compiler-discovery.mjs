@@ -67,6 +67,41 @@ try {
     path.join(path.dirname(path.dirname(macClient)), "Resources"),
   );
 
+  // Deployed macOS builds are stored one level below each build directory in OsxClient.
+  // Editor deployments still use the outer name AllOutClient.app, but keep the analysis-enabled
+  // client in Contents/Helpers rather than at the outer bundle's main executable path.
+  const deployedEditorBundle = path.join(
+    temporaryRoot,
+    "Library",
+    "Application Support",
+    "AllOut",
+    "current-editor",
+    "OsxClient",
+    "AllOutClient.app",
+  );
+  const deployedEditorClient = path.join(
+    deployedEditorBundle,
+    "Contents",
+    "Helpers",
+    "AllOutClient.app",
+    "Contents",
+    "MacOS",
+    "AllOutClient",
+  );
+  await executable(deployedEditorClient);
+  assert.equal(
+    await discovery.findNewestInstalledCompiler({
+      platform: "darwin",
+      homeDir: temporaryRoot,
+      applicationDirs: [],
+    }),
+    deployedEditorClient,
+  );
+  assert.equal(
+    await discovery.resolveCompilerPath(deployedEditorBundle, "darwin"),
+    deployedEditorClient,
+  );
+
   console.log("Compiler discovery supports Windows installs and macOS app bundles.");
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true });

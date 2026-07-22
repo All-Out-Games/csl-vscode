@@ -10,19 +10,19 @@ export interface CompilerDiscoveryOptions {
   applicationDirs?: string[];
 }
 
-function macClientInBundle(bundle: string): string {
-  if (path.basename(bundle).toLowerCase() === "alloutclient.app") {
-    return path.join(bundle, "Contents", "MacOS", "AllOutClient");
-  }
-  return path.join(
-    bundle,
-    "Contents",
-    "Helpers",
-    "AllOutClient.app",
-    "Contents",
-    "MacOS",
-    "AllOutClient",
-  );
+function macClientCandidates(bundle: string): string[] {
+  return [
+    path.join(bundle, "Contents", "MacOS", "AllOutClient"),
+    path.join(
+      bundle,
+      "Contents",
+      "Helpers",
+      "AllOutClient.app",
+      "Contents",
+      "MacOS",
+      "AllOutClient",
+    ),
+  ];
 }
 
 async function usableExecutable(file: string, platform: NodeJS.Platform): Promise<boolean> {
@@ -44,8 +44,9 @@ export async function resolveCompilerPath(
   if (await usableExecutable(candidate, platform)) return candidate;
 
   if (platform === "darwin" && candidate.toLowerCase().endsWith(".app")) {
-    const bundledClient = macClientInBundle(candidate);
-    if (await usableExecutable(bundledClient, platform)) return bundledClient;
+    for (const bundledClient of macClientCandidates(candidate)) {
+      if (await usableExecutable(bundledClient, platform)) return bundledClient;
+    }
   }
   return null;
 }
@@ -58,6 +59,17 @@ async function addCandidate(
   if (!(await usableExecutable(file, platform))) return;
   const stat = await fs.stat(file);
   candidates.push({ file: path.resolve(file), mtime: stat.mtimeMs });
+}
+
+async function addMacBundleCandidate(
+  candidates: { file: string; mtime: number }[],
+  bundle: string,
+): Promise<void> {
+  for (const file of macClientCandidates(bundle)) {
+    if (!(await usableExecutable(file, "darwin"))) continue;
+    await addCandidate(candidates, file, "darwin");
+    return;
+  }
 }
 
 export async function findNewestInstalledCompiler(
@@ -73,29 +85,45 @@ export async function findNewestInstalledCompiler(
       "/Applications",
       path.join(homeDir, "Applications"),
     ];
-    const bundleNames = ["AllOutEditor.app", "All Out Editor.app", "All Out.app"];
+    const bundleNames = [
+      "AllOutEditor.app",
+      "All Out Editor.app",
+      "AllOutClient.app",
+      "All Out.app",
+    ];
     for (const applicationDir of applicationDirs) {
       for (const bundleName of bundleNames) {
-        await addCandidate(
+        await addMacBundleCandidate(
           candidates,
-          macClientInBundle(path.join(applicationDir, bundleName)),
-          platform,
+          path.join(applicationDir, bundleName),
         );
       }
     }
 
-    // Some internal builds are installed under the per-user All Out data directory.
+    // Launcher-managed builds are installed below a build-specific directory. Current macOS
+    // deployments include an OsxClient directory, while older internal builds placed the app
+    // directly below the build directory.
     const allOutDir = path.join(homeDir, "Library", "Application Support", "AllOut");
     try {
       for (const entry of await fs.readdir(allOutDir, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const base = path.join(allOutDir, entry.name);
-        await addCandidate(candidates, macClientInBundle(path.join(base, "AllOutEditor.app")), platform);
-        await addCandidate(candidates, macClientInBundle(path.join(base, "AllOutClient.app")), platform);
+        await addMacBundleCandidate(
+          candidates,
+          path.join(base, "OsxClient", "AllOutClient.app"),
+        );
+        await addMacBundleCandidate(candidates, path.join(base, "AllOutEditor.app"));
+        await addMacBundleCandidate(candidates, path.join(base, "AllOutClient.app"));
       }
     } catch {
       // The application-data install location is optional.
     }
+
+    // Legacy standalone client installs used this location outside Application Support.
+    await addMacBundleCandidate(
+      candidates,
+      path.join(homeDir, "Library", "AllOut", "Client", "OsxClient", "AllOutClient.app"),
+    );
   } else if (platform === "win32") {
     const appData = env.APPDATA ?? path.join(homeDir, "AppData", "Roaming");
     const allOutDir = path.join(appData, "AllOut");

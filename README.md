@@ -30,10 +30,12 @@ so Claude receives the same compiler-backed diagnostics and symbol intelligence.
 - An analysis-enabled All Out client
 
 On Windows, the extension automatically selects the newest installed client under
-`%APPDATA%\AllOut`. On macOS, it finds `AllOutEditor.app` in `/Applications` or
-`~/Applications` and uses its bundled `AllOutClient.app`. If no compatible client is found, run
-**CSL: Select Compiler** and choose `AllOutClient.exe`, `AllOutEditor.app`, `AllOutClient.app`, or
-the client executable. The selected client must support `-csl_analysis_json`.
+`%APPDATA%\AllOut`. On macOS, it selects the newest launcher-managed build under
+`~/Library/Application Support/AllOut` or a compatible app in `/Applications` or
+`~/Applications`, including editor bundles with a nested `AllOutClient.app`. If no compatible
+client is found, run **CSL: Select Compiler** and choose `AllOutClient.exe`, `AllOutEditor.app`,
+`AllOutClient.app`, or the client executable. The selected client must support
+`-csl_analysis_json`.
 
 ## Getting started
 

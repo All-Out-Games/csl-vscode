@@ -206,12 +206,6 @@ export async function activate(context: vscode.ExtensionContext) {
 
   // === Debug Adapter Setup ===
 
-  // Register the debug adapter descriptor factory
-  const factory = new AODebugAdapterDescriptorFactory();
-  context.subscriptions.push(
-    vscode.debug.registerDebugAdapterDescriptorFactory("ao", factory)
-  );
-
   // Register debug configuration provider
   const configProvider = new AODebugConfigurationProvider();
   context.subscriptions.push(
@@ -448,26 +442,6 @@ async function startDebugSession(port: number): Promise<void> {
     }
   } catch (error) {
     vscode.window.showErrorMessage(`Failed to start debug session: ${error}`);
-  }
-}
-
-/**
- * Factory that creates the debug adapter executable
- */
-class AODebugAdapterDescriptorFactory implements vscode.DebugAdapterDescriptorFactory {
-  createDebugAdapterDescriptor(
-    session: vscode.DebugSession,
-    executable: vscode.DebugAdapterExecutable | undefined
-  ): vscode.ProviderResult<vscode.DebugAdapterDescriptor> {
-    // Use the debug adapter defined in package.json
-    // The adapter will be spawned as a separate process
-    if (executable) {
-      return executable;
-    }
-
-    // Fallback: create executable manually
-    const adapterPath = path.join(__dirname, "debugAdapter.js");
-    return new vscode.DebugAdapterExecutable("node", [adapterPath]);
   }
 }
 

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/All-Out-Games/csl-vscode/actions/workflows/ci.yml/badge.svg)](https://github.com/All-Out-Games/csl-vscode/actions/workflows/ci.yml)
 
-CSL language support and AO debugging for Visual Studio Code and Cursor on
+CSL language support for Visual Studio Code and Cursor on
 Windows and macOS.
 
 The repository also contains a native Claude Code LSP plugin. It bundles the same language server,
@@ -21,7 +21,6 @@ so Claude receives the same compiler-backed diagnostics and symbol intelligence.
 - Document symbols, workspace symbols, and semantic highlighting
 - Exact overload resolution
 - Last-known-good navigation while the current edit contains a compiler error
-- AO debug adapter, automatic debug-server discovery, breakpoints, stepping, and timeline
 
 ## Requirements
 

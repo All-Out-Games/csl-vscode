@@ -48,7 +48,6 @@
   },
   "categories": [
     "Programming Languages",
-    "Debuggers",
     "Linters"
   ],
   "extensionKind": [
@@ -65,10 +64,7 @@
     }
   },
   "activationEvents": [
-    "onLanguage:csl",
-    "onDebug",
-    "onDebugResolve:ao",
-    "onDebugDynamicConfigurations:ao"
+    "onLanguage:csl"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -110,73 +106,7 @@
         "path": "./syntaxes/csl.tmLanguage.json"
       }
     ],
-    "debuggers": [
-      {
-        "type": "ao",
-        "label": "AO Debugger",
-        "languages": [
-          "csl"
-        ],
-        "program": "./dist/debugAdapter.js",
-        "runtime": "node",
-        "configurationAttributes": {
-          "launch": {
-            "required": [
-              "serverUrl"
-            ],
-            "properties": {
-              "serverUrl": {
-                "type": "string",
-                "description": "URL of the AO debug server",
-                "default": "http://localhost:3334"
-              },
-              "stopOnEntry": {
-                "type": "boolean",
-                "description": "Automatically stop after launch",
-                "default": true
-              }
-            }
-          },
-          "attach": {
-            "required": [
-              "serverUrl"
-            ],
-            "properties": {
-              "serverUrl": {
-                "type": "string",
-                "description": "URL of the AO debug server",
-                "default": "http://localhost:3334"
-              }
-            }
-          }
-        },
-        "initialConfigurations": [
-          {
-            "type": "ao",
-            "request": "attach",
-            "name": "Attach to AO",
-            "serverUrl": "http://localhost:3334"
-          }
-        ],
-        "configurationSnippets": [
-          {
-            "label": "AO: Attach",
-            "description": "Attach to a running AO debug server",
-            "body": {
-              "type": "ao",
-              "request": "attach",
-              "name": "Attach to AO",
-              "serverUrl": "http://localhost:${1:3334}"
-            }
-          }
-        ]
-      }
-    ],
     "commands": [
-      {
-        "command": "ao.autoAttach",
-        "title": "AO: Auto Attach to Debug Server"
-      },
       {
         "command": "csl.selectCompiler",
         "title": "CSL: Select Compiler"
@@ -189,26 +119,7 @@
         "command": "csl.showOutput",
         "title": "CSL: Show Language Server Output"
       }
-    ],
-    "viewsContainers": {
-      "panel": [
-        {
-          "id": "ao-panel",
-          "title": "AO",
-          "icon": "$(debug)"
-        }
-      ]
-    },
-    "views": {
-      "ao-panel": [
-        {
-          "type": "webview",
-          "id": "ao.timeline",
-          "name": "Timeline",
-          "when": "ao.debugActive"
-        }
-      ]
-    }
+    ]
   },
   "scripts": {
     "vscode:prepublish": "npm run build:production",
@@ -237,8 +148,6 @@
   "devDependencies": {
     "@types/node": "^20.19.43",
     "@types/vscode": "^1.91.0",
-    "@vscode/debugadapter": "^1.68.0",
-    "@vscode/debugprotocol": "^1.68.0",
     "@vscode/test-electron": "^3.0.0",
     "@vscode/vsce": "^3.9.2",
     "esbuild": "^0.28.1",

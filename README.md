@@ -75,6 +75,8 @@ configured compiler. See [PRIVACY.md](PRIVACY.md) for details.
 
 ## Development
 
+Build and package the extension with Node.js 22.
+
 ```powershell
 npm ci
 npm run compile

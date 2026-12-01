@@ -145,15 +145,20 @@
     "package:open-vsx": "npm run validate:release && npm run build:production && node scripts/package-open-vsx.mjs",
     "publish:vsce": "npm run validate:release && node scripts/publish-vsix.mjs"
   },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.10"
+    }
+  },
   "devDependencies": {
     "@types/node": "^20.19.43",
     "@types/vscode": "^1.91.0",
     "@vscode/test-electron": "^3.0.0",
-    "@vscode/vsce": "^3.9.2",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.1",
     "fast-glob": "^3.3.3",
     "typescript": "^5.9.3",
-    "vscode-languageclient": "^10.1.0",
+    "vscode-languageclient": "^12.0.0",
     "vscode-languageserver": "^10.1.0",
     "vscode-languageserver-textdocument": "^1.0.13",
     "vscode-uri": "^3.0.8"

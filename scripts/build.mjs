@@ -7,7 +7,6 @@ const watch = process.argv.includes("--watch");
 const options = {
   entryPoints: {
     extension: "src/extension.ts",
-    debugAdapter: "src/debugAdapter.ts",
     server: "server/src/server.ts",
     compilerAnalyzer: "server/src/compilerAnalyzer.ts",
   },
@@ -32,7 +31,7 @@ if (!watch) {
 const context = await esbuild.context(options);
 if (watch) {
   await context.watch();
-  console.log("Watching extension, debug adapter, and language server bundles.");
+  console.log("Watching extension and language server bundles.");
 } else {
   await context.rebuild();
   await context.dispose();

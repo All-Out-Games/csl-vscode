@@ -55,5 +55,3 @@ Claude Code can use compiler diagnostics, definitions, references, hover informa
 workspace symbols, completions, signatures, rename, and semantic tokens exposed by the CSL language
 server. Analysis runs locally against a temporary mirror so unsaved changes do not modify the game
 project.
-
-This plugin does not include the Visual Studio Code debugger or timeline UI.

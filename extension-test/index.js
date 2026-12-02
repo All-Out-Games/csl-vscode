@@ -24,7 +24,6 @@ async function run() {
     "csl.selectCompiler",
     "csl.restartLanguageServer",
     "csl.showOutput",
-    "ao.autoAttach",
   ]) {
     assert.ok(commands.has(command), `Expected command to be registered: ${command}`);
   }
